@@ -1,0 +1,49 @@
+# Pilih file ini melalui --config. Nilai biaya adalah asumsi simulasi.
+[exchange]
+name = "bybit"
+environment = "demo"
+market_type = "linear_perpetual"
+symbol = "ZEC/USDT:USDT"
+position_mode = "one_way"
+margin_mode = "cross"
+
+[analysis]
+trigger_timeframe = "15m"
+context_timeframes = ["1h", "4h"]
+timeout_seconds = 60
+max_tool_calls = 8
+max_output_tokens = 2500
+plan_ttl_seconds = 90
+max_quote_age_seconds = 5
+max_entry_deviation_fraction = 0.0015
+
+[risk]
+per_trade_equity_fraction = 0.0025
+max_notional_equity_fraction = 0.5
+daily_loss_equity_fraction = 0.01
+max_positions = 1
+min_reward_risk = 1.2
+max_spread_bps = 10
+fee_bps = 6
+slippage_bps = 3
+
+[paper]
+initial_equity = 1000
+wait_minutes = 60
+funding_bps_per_8h = 0
+
+[schedule]
+close_buffer_seconds = 5
+candidates = 3
+min_turnover_usdt = 10000000
+min_range_pct = 1
+
+[execution]
+demo_enabled = false
+entry_order_type = "market"
+pending_poll_seconds = 2
+position_poll_seconds = 5
+protection_deadline_seconds = 10
+
+[storage]
+database_path = "data/demo.sqlite3"

@@ -1,0 +1,147 @@
+# Operasi Bybit Cross, simulasi dan evaluasi
+
+Semua perintah dijalankan dari root project. Tambahkan `--config configs/demo.example.toml`
+bila ingin menggunakan file contoh. Tanpa flag itu, Settings memakai default, environment
+dan `.env`. Pair default di kode adalah BTC, sedangkan contoh TOML memilih ZEC.
+Semua harga contoh bersifat ilustratif.
+
+## Ukuran posisi dan leverage
+
+```powershell
+uv run bybit-agent size --symbol "ZEC/USDT:USDT" --capital 1000 --risk-pct 0.25 --entry 600 --stop 594 --target 620
+uv run bybit-agent preflight --symbol "ZEC/USDT:USDT"
+```
+
+`size` mengambil spesifikasi dan batas risiko publik. Input modal dalam USDT,
+`--risk-pct 0.25` berarti 0,25%. Preview menganggap seluruh modal tersedia, bid,
+ask dan mark sama dengan entry, tanpa posisi atau order. `preflight` membaca akun
+Demo yang sebenarnya. Nilai `ready` menggambarkan pemeriksaan saat itu. Hak tulis
+API, fill dan proteksi perlu diuji terpisah.
+
+Perhitungan di [calculator.py](../src/bybit_agent/risk/calculator.py) mengikuti
+[tab XBTUSD](https://antiliquidation.gitlab.io/#XbtUsd) dan urutan pembulatan
+[kode kalkulator](https://antiliquidation.gitlab.io/assets/scripts/main.js).
+Tab tersebut mengonversi BTC ke USD. Di sini modal sudah dalam USDT.
+Hasil setiap langkah yang dibulatkan menjadi input langkah berikutnya.
+
+```text
+capital            = round(equity_USDT, 2)
+reference_risk     = round(capital / 100 × risk_pct, 0)
+reference_stop_pct = round(abs(entry_reference - stop_loss) / entry_reference × 100, 2)
+reference_notional = round(reference_risk / reference_stop_pct × 100, 0)
+reference_leverage = round(reference_notional / reference_risk, 0)
+exchange_leverage  = floor_to_step(min(reference_leverage, instrument_max, tier_max))
+```
+
+Contoh di atas menghasilkan risiko acuan 3 USDT, jarak stop 1%, nilai posisi acuan
+300 USDT dan leverage 100×. Jika Bybit mengizinkan maksimal 75×, engine memilih 75×.
+Untuk jarak 2% dan maksimum 75×, hasil 50× dipakai penuh. Engine membaca
+[min, max, step](https://bybit-exchange.github.io/docs/v5/market/instrument) dan
+[tingkat batas risiko](https://bybit-exchange.github.io/docs/v5/market/risk-limit)
+per instrumen. Konfigurasi lama `exchange.leverage` harus dihapus. Jika risiko
+atau jarak stop dibulatkan ke nol, tidak ada hasil yang terdefinisi dan entry ditolak.
+
+[Risk engine](../src/bybit_agent/risk/engine.py) mengubah nilai posisi menjadi jumlah
+kontrak dengan membagi notional acuan dengan harga acuan dan contractSize. Selanjutnya
+engine memilih jumlah yang memenuhi semua batas, membulatkan ke bawah mengikuti qtyStep,
+dan menolak jumlah di bawah minimum. Batas risiko uang tetap memakai angka presisi
+penuh. Dalam contoh ini anggarannya 2,50 USDT meskipun kalkulator menampilkan 3.
+Ukuran akhir memperhitungkan potensi rugi ke stop, biaya, slippage, maksimum order
+market, margin tersedia dan eksposur nominal. `effective_leverage` adalah rasio
+notional akhir terhadap ekuitas. `estimated_margin` memakai pendekatan konservatif
+dengan cadangan biaya dan [mark price](https://www.bybit.com/help-center/article/Initial-Margin-USDT-Contract).
+Kalkulator tidak memprediksi harga likuidasi akun Cross.
+
+Parameter awal eksperimen meliputi risiko 0,25% per posisi, eksposur nominal 50%
+ekuitas, minimum reward/risk neto 1,2, spread 10 bps, fee 6 bps per sisi dan
+slippage 3 bps per sisi. Sesuaikan asumsi biaya dengan akun. Batas rugi 1%
+diukur dari ekuitas pertama yang tercatat pada hari UTC oleh jalur Demo. Pelanggaran
+yang teramati saat cek entry mengunci entry berikutnya sampai hari UTC baru.
+Perpindahan saldo eksternal dapat memengaruhi angka ini. Gunakan akun Demo khusus.
+
+## Scan, jadwal dan simulasi
+
+```powershell
+uv run bybit-agent scan
+uv run bybit-agent schedule --symbol "ZEC/USDT:USDT" --paper
+uv run bybit-agent schedule --scan --paper --continuous
+uv run bybit-agent evaluate
+uv run bybit-agent evaluate --offline
+uv run bybit-agent report
+uv run bybit-agent recover
+```
+
+- `scan` membaca ticker publik untuk perpetual USDT aktif. Filter awal memakai turnover
+  24 jam minimal 10 juta USDT, rentang high/low minimal 1% dan batas spread. Urutan
+  memakai turnover, lalu rentang dan nama. Default tiga kandidat, maksimum sepuluh.
+  Tidak ada panggilan LLM sampai perintah analisis dijalankan.
+- `schedule` memproses penutupan 15m terakhir. Buffer default 5 detik. Flag
+  `--continuous` menjalankan loop di terminal hingga dihentikan. Setiap pasangan
+  simbol dan waktu penutupan diproses maksimal sekali dalam satu database, termasuk
+  saat gagal. `schedule` dan `run-demo` berbagi penanda ini. `analyze-once` tetap
+  merupakan perintah manual terpisah. Candle yang terlewat selama program mati
+  tidak memicu entry retrospektif.
+- `--paper` memperbarui simulasi setelah siklus analisis. `evaluate` juga bisa
+  dijalankan sendiri. Keputusan tersimpan diurutkan berdasarkan waktu publikasi
+  dan ID. Agent tidak dipanggil ulang. Menambahkan `--symbol` pada `evaluate` dan
+  `report` membuat eksperimen terpisah untuk satu pair. Gunakan filter dan
+  konfigurasi yang sama untuk keduanya.
+- `recover` menandai run analisis yang melewati timeout aslinya ditambah 60 detik
+  sebagai gagal. Event lama tetap terkunci. Rekonsiliasi order punya jalur tersendiri.
+
+Simulasi memakai pembukaan menit penuh berikutnya setelah publikasi dan hanya
+menilai candle 1m yang sudah tertutup. Data 1m dan aturan instrumen tersimpan
+di `evaluation_inputs`. Angka historis menggunakan spesifikasi yang tersedia
+ketika evaluasi pertama dilakukan. Replay offline memakai salinan lokal dan
+memerlukan evaluasi online sebelumnya. Tidak ada spread historis dari OHLC.
+Posisi berakhir paling lambat pada menit penuh terakhir sebelum batas holding.
+Jika terjadi gap melalui stop, harga pembukaan dipakai. Jika TP dan SL tersentuh
+dalam satu menit tanpa urutan yang bisa ditentukan, SL didahulukan dan hasil
+ditandai `ambiguous`. Fee dihitung pada dua sisi dan slippage masuk harga fill.
+Funding memakai asumsi proporsional per delapan jam, default nol.
+
+`signal_exit` mengukur sentuhan level usulan, termasuk sinyal yang ditolak. Portofolio
+paper hanya membuka satu posisi sekaligus, memeriksa expiry, deviasi dan batas risiko.
+`PENDING` atau `OPEN` berarti data berikutnya masih diperlukan. `WAIT` diamati
+selama 60 menit secara default, tanpa transaksi. Laporan menampilkan net PnL,
+expectancy R, win rate, profit factor, kurva ekuitas dan drawdown berdasarkan posisi
+tertutup. Perbandingan arah dengan EMA200 menggunakan return horizon yang sama
+tanpa biaya atau SL/TP. Statistik per versi mengelompokkan hasil portofolio
+berdasarkan model, hash prompt dan konfigurasi. Sampel sedikit belum cukup
+untuk menilai performa. Nilai tanpa pembagi yang valid ditampilkan sebagai null.
+
+## Siklus eksekusi Demo
+
+`diagnose`, `snapshot`, `size`, `preflight`, `analyze-once`, `schedule`, `scan`,
+`evaluate`, `report`, `recover` dan `reconcile` tanpa konfirmasi tidak mengirim order.
+Untuk mengaktifkan penulisan Demo gunakan `TRADING_EXECUTION__DEMO_ENABLED=true`
+di environment atau `[execution] demo_enabled = true` dalam TOML yang dipilih,
+lalu jalankan perintah dengan `--confirm-demo`.
+
+```powershell
+uv run bybit-agent run-demo --symbol "ZEC/USDT:USDT" --confirm-demo
+uv run bybit-agent reconcile
+uv run bybit-agent reconcile --confirm-demo
+```
+
+`run-demo` memeriksa intent lama terlebih dahulu. Untuk entry baru, akun harus
+Cross (`REGULAR_MARGIN`) dan one-way, tanpa posisi atau order USDT linear lain.
+Engine menyimpan intent, lalu [mengatur leverage](https://bybit-exchange.github.io/docs/v5/position/leverage)
+buy dan sell yang sama bila perlu. Sesudah perubahan, engine membaca ulang akun
+dan harga. Jika verifikasi gagal, tidak ada submit. Leverage yang berhasil diubah
+tetap berlaku pada akun meskipun entry berikutnya ditolak.
+
+Order market mengikutkan SL dan TP Full dengan trigger LastPrice. Engine
+[memeriksa order](https://bybit-exchange.github.io/docs/v5/order/create-order),
+[fill](https://bybit-exchange.github.io/docs/v5/order/execution) dan posisi lewat REST.
+Hanya host [Demo](https://bybit-exchange.github.io/docs/v5/demo) menerima request
+private. Polling tetap berjalan saat agent menilai HOLD/CLOSE. Ketika proteksi
+hilang atau batas waktu posisi tercapai, engine mencoba close reduce-only pada
+jumlah yang terverifikasi. Kegagalan exchange dapat menunda penutupan.
+
+Setelah restart, `reconcile` menampilkan status lokal dan exchange. Versi dengan
+konfirmasi melanjutkan pemantauan dan dapat membatalkan sisa entry atau menutup
+posisi. Saat `RECOVERY_REQUIRED` bertahan, cek order, fill dan posisi di akun Demo.
+Jangan menghapus jurnal atau mengulang entry untuk mengatasi hasil submit yang
+belum jelas. Posisi asing atau histori yang tidak lengkap memerlukan pemeriksaan
+manual. Proses harus tetap berjalan untuk review serta batas waktu otomatis.
