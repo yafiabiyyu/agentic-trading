@@ -1,5 +1,5 @@
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
 import pytest
@@ -29,6 +29,26 @@ def test_sources_and_secrets(tmp_path, monkeypatch):
     monkeypatch.setenv("TRADING_EXCHANGE__ENVIRONMENT", "mainnet")
     with pytest.raises(ValidationError):
         load_settings(config)
+
+
+def test_collection_waits_only_for_small_clock_skew(monkeypatch):
+    from bybit_agent.market import snapshots
+
+    cutoff = datetime.now(UTC)
+    times = iter([cutoff - timedelta(seconds=1), cutoff, cutoff - timedelta(seconds=3)])
+    sleeps = []
+
+    class Clock:
+        @staticmethod
+        def now(tz):
+            return next(times)
+
+    monkeypatch.setattr(snapshots, "datetime", Clock)
+    monkeypatch.setattr(snapshots.time, "sleep", sleeps.append)
+    assert snapshots.collection_time(cutoff) == cutoff
+    with pytest.raises(ValueError, match="local clock"):
+        snapshots.collection_time(cutoff)
+    assert sleeps == [1]
 
 
 def test_transport_blocks_mutation_and_wrong_host():

@@ -1,4 +1,5 @@
 import itertools
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -10,6 +11,20 @@ from bybit_agent.exchange.port import ReadOnlyExchange
 
 INTERVALS = {"15m": 900_000, "1h": 3_600_000, "4h": 14_400_000}
 CLOSED_CANDLES = 500
+
+
+def collection_time(cutoff: datetime) -> datetime:
+    """Wait out small server clock offsets without publishing future timestamps."""
+    now = datetime.now(UTC)
+    delay = (cutoff - now).total_seconds()
+    if 0 < delay <= 2:
+        time.sleep(delay)
+        now = datetime.now(UTC)
+    if now < cutoff:
+        raise ValueError(
+            "Bybit time is ahead of the local clock. Check clock synchronization."
+        )
+    return now
 
 
 def closed_frame(rows, timeframe: str, cutoff_ms: int) -> Frame:
@@ -99,10 +114,11 @@ def collect_snapshot(
     account_state = reader.account() if include_account else None
     if account_state is not None:
         account_state = {**account_state, "observed_at": datetime.now(UTC).isoformat()}
+    cutoff = datetime.fromtimestamp(cutoff_ms / 1000, UTC)
     return Snapshot(
         symbol=reader.symbol,
-        cutoff=datetime.fromtimestamp(cutoff_ms / 1000, UTC),
-        collected_at=datetime.now(UTC),
+        cutoff=cutoff,
+        collected_at=collection_time(cutoff),
         frames=frames,
         account_state=account_state,
     )
