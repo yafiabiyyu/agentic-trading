@@ -32,6 +32,9 @@ def pages(method, params):
 
 
 class DemoTransport(ReadOnlyBybit):
+    # Active orders use the monitor's own polling and recovery deadlines.
+    max_read_retries = 0
+
     def sign(self, path, api=None, method="GET", params=None):
         if method == "GET":
             return super().sign(path, api, method, params)
@@ -87,10 +90,10 @@ class DemoTransport(ReadOnlyBybit):
 
 
 class DemoReader(BybitReader):
-    def __init__(self, settings):
+    def __init__(self, settings, *, markets_from=None):
         if not (settings.api_key and settings.api_secret):
             raise ValueError("Demo credentials required")
-        super().__init__(settings)
+        super().__init__(settings, markets_from=markets_from)
         market = self.market()
         self.rules = instrument(market, self.client)
         self.params = {"category": "linear", "symbol": market["id"]}
@@ -212,12 +215,12 @@ class DemoReader(BybitReader):
 class DemoBroker(DemoReader):
     transport = DemoTransport
 
-    def __init__(self, settings, *, confirmed):
+    def __init__(self, settings, *, confirmed, markets_from=None):
         if not (settings.execution.demo_enabled and confirmed):
             raise ValueError(
                 "Demo execution disabled. Requires demo_enabled and --confirm-demo"
             )
-        super().__init__(settings)
+        super().__init__(settings, markets_from=markets_from)
 
     def set_leverage(self, leverage):
         if (

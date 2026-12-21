@@ -1,0 +1,86 @@
+import json
+
+import ccxt
+import pytest
+from requests import Response
+
+from bybit_agent.config import Settings
+from bybit_agent.exchange import bybit_ccxt
+from bybit_agent.exchange.bybit_ccxt import BybitReader, BybitReadLimit
+from bybit_agent.exchange.demo import DemoTransport
+
+
+def mock_http(monkeypatch, client, responses):
+    calls = []
+    delays = []
+
+    def request(method, url, **kwargs):
+        calls.append(method)
+        response = Response()
+        status, code, headers = responses[min(len(calls) - 1, len(responses) - 1)]
+        response.status_code = status
+        response.headers.update(headers)
+        response._content = json.dumps(
+            {"time": 10000, "retCode": code, "retMsg": "raw-secret"}
+        ).encode()
+        return response
+
+    client.enableRateLimit = False
+    monkeypatch.setattr(client.session, "request", request)
+    monkeypatch.setattr(bybit_ccxt.time, "sleep", delays.append)
+    return calls, delays
+
+
+def test_retries_only_failed_get_with_server_delay(monkeypatch):
+    reader = BybitReader(Settings(_env_file=None))
+    calls, delays = mock_http(
+        monkeypatch,
+        reader.client,
+        [
+            (200, 10006, {"X-Bapi-Limit-Reset-Timestamp": "11500"}),
+            (429, 429, {}),
+            (200, 0, {}),
+        ],
+    )
+    assert reader.client.public_get_v5_market_time()["retCode"] == 0
+    assert calls == ["GET"] * 3 and delays == [1.5, 2]
+    assert reader.client.read_retries == 2
+
+
+@pytest.mark.parametrize(
+    "status,code,headers,retries",
+    [
+        (429, 429, {}, 2),
+        (403, 0, {}, 0),
+        (200, 10006, {"Retry-After": "60"}, 0),
+        (200, 10006, {"Retry-After": "not numeric"}, 0),
+    ],
+)
+def test_limits_are_bounded_and_redacted(monkeypatch, status, code, headers, retries):
+    reader = BybitReader(Settings(_env_file=None))
+    calls, delays = mock_http(monkeypatch, reader.client, [(status, code, headers)])
+    with pytest.raises(BybitReadLimit) as error:
+        reader.client.public_get_v5_market_kline({"symbol": "XYZUSDT"})
+    details = error.value.details()
+    assert len(calls) == retries + 1 and len(delays) == retries
+    assert details["endpoint"] == "v5/market/kline"
+    assert details["read_retries"] == retries and details["http_status"] == status
+    assert "raw-secret" not in str(details) and "XYZUSDT" not in str(details)
+
+
+def test_no_retry_on_leverage_change_or_active_monitor(monkeypatch):
+    client = DemoTransport({"apiKey": "test", "secret": "test"})
+    client.urls["api"]["private"] = "https://api-demo.bybit.com"
+    calls, delays = mock_http(monkeypatch, client, [(200, 10006, {})])
+    with pytest.raises(ccxt.RateLimitExceeded):
+        client.private_post_v5_position_set_leverage(
+            {
+                "category": "linear",
+                "symbol": "BTCUSDT",
+                "buyLeverage": "3",
+                "sellLeverage": "3",
+            }
+        )
+    with pytest.raises(BybitReadLimit):
+        client.private_get_v5_position_list({"category": "linear", "symbol": "BTCUSDT"})
+    assert calls == ["POST", "GET"] and not delays

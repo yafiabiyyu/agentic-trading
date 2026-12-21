@@ -1,5 +1,6 @@
 """Read-only CCXT transport with a request-level allowlist."""
 
+import time
 from urllib.parse import urlsplit
 
 import ccxt
@@ -23,7 +24,100 @@ PRIVATE_PATHS = {
 }
 
 
+class BybitReadLimit(ccxt.RateLimitExceeded):
+    """Only expose allowlisted endpoint names and numeric response metadata."""
+
+    def __init__(self, endpoint, status, response, headers):
+        super().__init__("Bybit read rate limit or access restriction")
+        self.endpoint = endpoint
+        self.http_status = status
+        self.ret_code = str(response.get("retCode", ""))
+        self.retries = 0
+        self.retry_after = 0.0
+        self.blocked = status == 403 or self.ret_code == "10018"
+        try:
+            reset = int(headers.get("X-Bapi-Limit-Reset-Timestamp", 0))
+            now = int(response.get("time") or time.time() * 1000)
+            self.retry_after = max(
+                0, (reset - now) / 1000, int(headers.get("Retry-After", 0))
+            )
+        except (TypeError, ValueError, OverflowError):
+            # A malformed or non-numeric server delay must not trigger a fast retry.
+            self.blocked = True
+
+    def details(self):
+        data = {
+            "error_type": "RateLimitExceeded",
+            "endpoint": self.endpoint,
+            "http_status": self.http_status,
+            "read_retries": self.retries,
+        }
+        if self.ret_code in {"429", "10006", "10018"}:
+            data["ret_code"] = int(self.ret_code)
+        if self.blocked:
+            data["retry_blocked"] = True
+        if self.retry_after:
+            data["retry_after"] = self.retry_after
+        return data
+
+
 class ReadOnlyBybit(ccxt.bybit):
+    max_read_retries = 2
+    read_retries = 0
+
+    def handle_errors(
+        self,
+        code,
+        reason,
+        url,
+        method,
+        headers,
+        body,
+        response,
+        requestHeaders,
+        requestBody,
+    ):
+        data = response if isinstance(response, dict) else {}
+        if method == "GET" and (
+            code in (403, 429) or str(data.get("retCode")) in {"429", "10006", "10018"}
+        ):
+            path = urlsplit(url).path.lstrip("/")
+            if path in PUBLIC_PATHS or path in PRIVATE_PATHS:
+                raise BybitReadLimit(path, code, data, headers or {})
+        return super().handle_errors(
+            code,
+            reason,
+            url,
+            method,
+            headers,
+            body,
+            response,
+            requestHeaders,
+            requestBody,
+        )
+
+    def request(self, path, api=None, method="GET", params=None, config=None):
+        # Retry just the failed GET and let CCXT sign it again. Never replay a POST.
+        retries = 0
+        while True:
+            try:
+                return super().request(
+                    path, api or ["public"], method, params or {}, config or {}
+                )
+            except BybitReadLimit as exc:
+                exc.retries = retries
+                delay = max(2**retries, exc.retry_after)
+                if (
+                    method != "GET"
+                    or exc.blocked
+                    or retries >= self.max_read_retries
+                    or delay > 5
+                ):
+                    raise
+                time.sleep(delay)
+                retries += 1
+                self.read_retries += 1
+
     def sign(self, path, api=None, method="GET", params=None):
         api = ["public"] if api is None else [api] if isinstance(api, str) else api
         api_name = api[0] if len(api) == 1 else None
@@ -47,7 +141,7 @@ class ReadOnlyBybit(ccxt.bybit):
 class BybitReader:
     transport = ReadOnlyBybit
 
-    def __init__(self, settings: Settings):
+    def __init__(self, settings: Settings, *, markets_from=None):
         self.symbol = settings.exchange.symbol
         self.client = self.transport(
             {
@@ -75,6 +169,8 @@ class BybitReader:
                 if key.startswith("private")
                 else "https://api.bybit.com"
             )
+        if markets_from is not None:
+            self.client.set_markets_from_exchange(markets_from)
 
     def market(self):
         self.client.load_markets()
