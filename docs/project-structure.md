@@ -7,7 +7,12 @@ kontrak Pydantic dan lima callable read-only; storage sekarang mencakup migrasi,
 cache candle, snapshot immutable dan jurnal ringkasan keputusan. Integrasi Agno
 tersedia di agent/factory.py, agent/schemas.py, agent/facts.py, agent/analysis.py dan prompt entry_v3.md.
 Untuk modul operasional yang sudah tersedia, lihat [navigasi kode](code-navigation.md)
-dan [panduan operasi](operasi-demo.md). Pohon berikut merupakan rancangan awal.
+dan [panduan operasi](operasi-demo.md).
+
+> **CATATAN:** Pohon di bawah adalah rancangan awal tahap 1, BUKAN struktur kode
+> saat ini. Banyak entri (mis. `orchestrator.py`, `domain/events.py`,
+> `risk/validation.py`) belum ada; struktur aktual terimplementasi ada di
+> `src/bybit_agent/` dan terpetakan di `docs/code-navigation.md` serta `CLAUDE.md`.
 
 ```text
 trading-agent/

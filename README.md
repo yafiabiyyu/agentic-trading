@@ -84,6 +84,12 @@ analysis_runs. Ikuti [panduan OpenAI Like dan OmniRoute](docs/agent-analysis.md)
 konfigurasi LLM di `.env`. Jalankan `uv run bybit-agent analyze-once --symbol "ZEC/USDT:USDT"`
 untuk menganalisis ZEC tanpa mengirim order.
 
+`run-demo --scan --dry-run` mem-preview ranking antar-kandidat tanpa mengirim
+order apa pun: scanner memilih kandidat, agent `ranking_v1` memilih satu pemenang
+per penutupan 15m, dan hasilnya ditampilkan saja. Order baru benar-benar terkirim
+hanya jika `--confirm-demo` ditambahkan secara eksplisit; `--dry-run` tidak bisa
+digabung dengan `--confirm-demo`.
+
 ## Analisis dan operasi
 
 ```powershell
@@ -92,6 +98,7 @@ uv run bybit-agent scan
 uv run bybit-agent watch --top 5 --seconds 30
 uv run bybit-agent history --limit 10
 uv run bybit-agent schedule --scan --paper
+uv run bybit-agent run-demo --scan --dry-run
 uv run bybit-agent evaluate
 uv run bybit-agent report
 uv run bybit-agent preflight --symbol "ZEC/USDT:USDT"
@@ -112,7 +119,7 @@ flowchart TD
     R -->|public GET| PUB[api.bybit.com mainnet]
     R -->|private GET| DEMO[api-demo.bybit.com demo]
     S --> COL[market/snapshots.py<br/>collect_snapshot / closed_frame<br/>EMA20/200 RSI14 ATR14]
-    COL --> DB[(storage/database.py SQLite v4<br/>candles, market_snapshots,<br/>decisions, analysis_runs)]
+    COL --> DB[(storage/database.py SQLite v4<br/>candles, market_snapshots,<br/>decisions, analysis_runs, events)]
     A --> RUN[agent/analysis.py<br/>analyze_snapshot]
     RUN --> TOOLS[agent/tools.py SnapshotTools<br/>5 read-only tools, evidence_id]
     TOOLS --> DB
@@ -124,12 +131,17 @@ flowchart TD
     WATCH -->|--analyze dan candle 15m ditutup| COL
     SCH --> COL
     COL --> RUN
+    SCH -->|--scan| RC[ranked_cycle: shortlist paralel<br/>→ opportunities.choose]
+    RC --> RANK[agent/ranking.py<br/>ranking_v1, tanpa broker]
+    RC -->|pemenang| RISK
+    DB --> HIST[history / SQLite read-only<br/>tabel events]
     DB --> PAPER[evaluate] --> REPORT[report]
     RUN -->|run-demo| RISK[risk engine + sizing]
     RISK -->|disetujui| EXEC[Demo broker + monitor]
     EXEC -->|private REST| DEMO
-    EXEC --> REVIEW[HOLD / CLOSE]
-    REVIEW --> EXEC
+    EXEC --> REVIEW[execution/monitor<br/>agent/review HOLD / CLOSE]
+    REVIEW -->|reduce-only| EXEC
+    REC[reconcile] --> REVIEW
     RUN -.->|gagal/timeout| AUD[audit analysis_runs<br/>tanpa keputusan]
 ```
 
@@ -143,12 +155,14 @@ src/bybit_agent/
 ├── cli.py            # main dan dispatch ke commands.py
 ├── scheduler.py      # event candle, deduplikasi dan loop
 ├── watch.py          # pemindaian ulang, pemantauan harga dan antrean Agno
+├── opportunities.py  # pemilihan pemenang ranking antar-kandidat
+├── diagnostics.py    # sanitasi pesan error ke CLI
 ├── config.py         # pydantic-settings, prioritas sumber, validasi LLM URL
 ├── domain/models.py  # Candle, Frame, TrendContext, Snapshot (schema v3)
 ├── exchange/         # reader CCXT dan broker khusus Demo
 ├── market/           # koleksi candle closed, indikator, trend
 ├── storage/          # SQLite: migrasi, upsert candle, snapshot immutable, audit
-├── agent/            # Agno, 5 tools, validasi angka, prompt entry_v3 dan review_v2
+├── agent/            # Agno, 5 tools, validasi angka, prompt entry_v3 dan review_v2, ranking_v1
 ├── risk/             # kalkulator dan sizing kontrak linear
 ├── execution/        # intent, proteksi, close dan rekonsiliasi
 └── evaluation/       # replay, simulasi dan laporan

@@ -80,4 +80,5 @@ Waktu `available_at` wajib sadar timezone dan tidak mendahului pengumpulan
 snapshot sumber. Writer agent menetapkannya pada waktu
 hasil benar-benar tersedia; jangan memakai waktu candle sebagai waktu keputusan.
 `analyze-once` mengisi jurnal setelah validasi sukses. SQLite schema saat ini
-versi 3 karena audit `analysis_runs` sudah ditambahkan. Riwayat kosong adalah hasil valid.
+`user_version=4` (payload snapshot tetap schema v3); tabel `events` ditambahkan
+untuk riwayat siklus. Riwayat kosong adalah hasil valid.
