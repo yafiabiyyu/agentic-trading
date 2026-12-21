@@ -31,6 +31,11 @@ from bybit_agent.storage.database import (
 class AnalysisError(ValueError):
     """Contains only a safe status code and run ID, never provider response text."""
 
+    def __init__(self, message, *, run_id=None, error_code=None):
+        super().__init__(message)
+        self.run_id = run_id
+        self.error_code = error_code
+
 
 def validation_details(exc: ValidationError) -> list[dict]:
     return [
@@ -272,6 +277,10 @@ async def analyze_snapshot(
             "analysis_only": True,
         }
         status = "SUCCEEDED"
+    except (asyncio.CancelledError, KeyboardInterrupt):
+        # asyncio.run cancels the main task on the first Ctrl+C.
+        status, error_code, decision = "FAILED", "INTERRUPTED", None
+        raise
     except TimeoutError:
         status, error_code = "TIMEOUT", "ANALYSIS_TIMEOUT"
     except ValidationError as exc:
@@ -281,16 +290,17 @@ async def analyze_snapshot(
         error_code = str(exc)
     except Exception:  # noqa: BLE001 -- sanitize unknown gateway errors at the run boundary
         error_code = "PROVIDER_OR_RUNTIME_ERROR"
-    audit.update(
-        status=status,
-        error_code=error_code,
-        tool_calls=tools.calls,
-        tool_errors=tools.errors,
-        provider_requests=getattr(getattr(agent, "model", None), "requests", []),
-        finished_at=datetime.now(UTC).isoformat(),
-        duration_seconds=time.monotonic() - timer,
-    )
-    finish_analysis_run(path, run_id, status, audit, decision=decision)
+    finally:
+        audit.update(
+            status=status,
+            error_code=error_code,
+            tool_calls=tools.calls,
+            tool_errors=tools.errors,
+            provider_requests=getattr(getattr(agent, "model", None), "requests", []),
+            finished_at=datetime.now(UTC).isoformat(),
+            duration_seconds=time.monotonic() - timer,
+        )
+        finish_analysis_run(path, run_id, status, audit, decision=decision)
     if decision is None:
         fields = [
             e["field"]
@@ -302,7 +312,11 @@ async def analyze_snapshot(
             detail += "; provider_http=" + ",".join(
                 map(str, audit["provider_http_codes"])
             )
-        raise AnalysisError(f"Analysis failed: {error_code}{detail}; run_id={run_id}")
+        raise AnalysisError(
+            f"Analysis failed: {error_code}{detail}; run_id={run_id}",
+            run_id=run_id,
+            error_code=error_code,
+        )
     return {
         "run_id": run_id,
         "status": status,

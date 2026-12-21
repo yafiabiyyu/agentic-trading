@@ -76,6 +76,18 @@ def proposal(action, evidence):
     }
 
 
+def test_openai_like_uses_configured_gateway_for_entry_and_review(tmp_path):
+    settings, sid = setup_run(tmp_path)
+    tools = SnapshotTools(settings.storage.database_path, sid)
+    for provider in ("omniroute", "openai_like", "openai_compatible"):
+        settings.llm_provider = provider
+        for review in (False, True):
+            model = build_agent(settings, tools, review=review).model
+            assert isinstance(model, EvidenceFirstChat)
+            assert model.id == settings.llm_model_id
+            assert model.base_url == settings.llm_base_url
+
+
 @pytest.mark.parametrize("action", ["LONG", "SHORT", "WAIT"])
 @pytest.mark.parametrize("native_schema", [False, True])
 def test_actual_agno_tools_and_chat_protocol(tmp_path, action, native_schema):
@@ -122,7 +134,10 @@ def test_actual_agno_tools_and_chat_protocol(tmp_path, action, native_schema):
                         }
                         for index, (name, args) in enumerate(
                             [
-                                ("get_trend_context", {}),
+                                (
+                                    "get_trend_context",
+                                    {"timeframe": "15m"} if action == "SHORT" else {},
+                                ),
                                 ("get_candles", {"timeframe": "15m", "limit": 1}),
                                 ("get_indicators", {"timeframe": "15m"}),
                             ]
@@ -191,6 +206,63 @@ def test_actual_agno_tools_and_chat_protocol(tmp_path, action, native_schema):
         assert status == "SUCCEEDED"
         assert "test-secret-never-log" not in audit
         assert len(json.loads(audit)["tool_calls"]) == 3
+        first_request = json.loads(audit)["provider_requests"][0]
+        assert first_request.get("trend_args_normalized", False) == (action == "SHORT")
+
+
+def test_watch_entry_rechecks_snapshot_and_never_submits(tmp_path, monkeypatch):
+    from bybit_agent import scheduler, watch
+    from bybit_agent.storage.operations import history
+
+    settings, sid = setup_run(tmp_path)
+    settings.execution.demo_enabled = True
+    snap = load_snapshot(settings.storage.database_path, sid)
+    symbol = snap.symbol
+    book = watch.Watchlist(settings, True, lambda _: None)
+    book.select(
+        [{"symbol": symbol}], SimpleNamespace(market=lambda s: {"id": "BTCUSDT"})
+    )
+    book.pending[symbol] = (scheduler.PERIOD, 0)
+    reader = SimpleNamespace(
+        client=SimpleNamespace(read_retries=1), market=lambda: None
+    )
+    monkeypatch.setattr(scheduler, "BybitReader", lambda *a, **kw: reader)
+    monkeypatch.setattr(scheduler, "collect_snapshot", lambda *args: snap)
+    monkeypatch.setattr(
+        scheduler, "DemoBroker", lambda *a, **kw: pytest.fail("Unexpected broker")
+    )
+
+    def factory(config, tools):
+        async def arun(message, stream):
+            evidence = [
+                tools.get_trend_context()["evidence_id"],
+                tools.get_candles("15m", 1)["evidence_id"],
+                tools.get_indicators("15m")["evidence_id"],
+            ]
+            return SimpleNamespace(content=proposal("LONG", evidence))
+
+        return SimpleNamespace(arun=arun)
+
+    async def run():
+        completed = asyncio.Event()
+        book.emit = lambda event: completed.set()
+        task = asyncio.create_task(watch.analyze_closes(book))
+        await asyncio.wait_for(completed.wait(), 3)
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+    monkeypatch.setattr(
+        scheduler,
+        "analyze_snapshot",
+        lambda s, key: analyze_snapshot(s, key, agent_factory=factory),
+    )
+    asyncio.run(run())
+    event = history(settings.storage.database_path, symbol)["events"][0]
+    assert event["mode"] == "watch" and event["action"] == "LONG"
+    assert event["read_retries"] == 1 and event["status"] == "SUCCEEDED"
+    with database(settings.storage.database_path) as con:
+        assert con.execute("SELECT count(*) FROM execution_intents").fetchone()[0] == 0
+        assert con.execute("SELECT count(*) FROM decisions").fetchone()[0] == 1
 
 
 @pytest.mark.parametrize(
@@ -233,6 +305,27 @@ def test_failure_never_publishes_decision(tmp_path, failure):
         ).fetchone()
         assert status in ("FAILED", "TIMEOUT")
         assert "sensitive-key" not in payload
+
+
+def test_cancelled_analysis_finishes_audit_without_publishing(tmp_path):
+    settings, sid = setup_run(tmp_path)
+
+    async def cancelled(message, stream=False):
+        raise asyncio.CancelledError
+
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(
+            analyze_snapshot(
+                settings, sid, agent_factory=lambda *_: SimpleNamespace(arun=cancelled)
+            )
+        )
+    with database(settings.storage.database_path) as con:
+        status, payload = con.execute(
+            "SELECT status, payload FROM analysis_runs"
+        ).fetchone()
+        assert status == "FAILED"
+        assert json.loads(payload)["error_code"] == "INTERRUPTED"
+        assert not con.execute("SELECT 1 FROM decisions").fetchone()
 
 
 def test_stale_snapshot_and_bad_endpoint(tmp_path):

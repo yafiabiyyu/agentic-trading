@@ -8,7 +8,7 @@ from bybit_agent.agent.facts import EmaChecks
 from bybit_agent.config import Model
 from bybit_agent.domain.trading import EntryDecision as EntryPlan
 
-__all__ = ["EntryDecision", "PositionReview"]
+__all__ = ["EntryDecision", "OpportunityRanking", "PositionReview"]
 
 
 def qualitative(value: str) -> str:
@@ -49,3 +49,9 @@ class PositionReview(Model):
     ema_checks: EmaChecks
     reason_summary: QualitativeText = Field(min_length=1, max_length=1000)
     evidence_ids: list[str] = Field(min_length=1, max_length=8)
+
+
+class OpportunityRanking(Model):
+    action: Literal["SELECT", "WAIT"]
+    ordered_symbols: list[str] = Field(min_length=1, max_length=10)
+    reason_summary: QualitativeText = Field(min_length=1, max_length=400)
