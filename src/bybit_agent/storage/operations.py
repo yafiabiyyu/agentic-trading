@@ -1,8 +1,11 @@
 """Operational journal. Never hold a SQLite transaction over network I/O."""
 
 import json
+import sqlite3
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from pathlib import Path
 
 from bybit_agent.storage.database import database
 
@@ -59,6 +62,72 @@ def finish_event(path, kind, symbol, close_ms, data):
             "UPDATE events SET status=?,payload=? WHERE kind=? AND symbol=? AND close_ms=?",
             (data["status"], encode(data), kind, symbol, close_ms),
         )
+
+
+def history(path, symbol=None, limit=10):
+    """Inspect recent events without migrating, claiming or modifying the journal."""
+    path = Path(path)
+    if not path.exists():
+        return {"events": []}
+    if not 1 <= limit <= 100:
+        raise ValueError("Expected 1 to 100 events")
+    uri = path.resolve().as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True)) as con:
+        if con.execute("PRAGMA user_version").fetchone()[0] != 4:
+            raise ValueError("History requires SQLite schema version 4")
+        rows = con.execute(
+            """SELECT kind, symbol, close_ms, status, payload FROM events
+            WHERE (? IS NULL OR symbol=?) ORDER BY close_ms DESC, symbol, kind LIMIT ?""",
+            (symbol, symbol, limit),
+        ).fetchall()
+    events = []
+    for kind, pair, close_ms, status, raw in rows:
+        data = json.loads(raw)
+        event = {
+            "kind": kind,
+            "symbol": pair,
+            "status": status,
+            "close_at": datetime.fromtimestamp(close_ms / 1000, UTC).isoformat(),
+        }
+        for name in (
+            "mode",
+            "stage",
+            "error_type",
+            "error_code",
+            "run_id",
+            "decision_id",
+            "schema",
+            "fields",
+            "validation_types",
+            "endpoint",
+            "http_status",
+            "ret_code",
+            "read_retries",
+            "retry_blocked",
+            "retry_after",
+            "action",
+            "selected",
+            "selected_symbol",
+            "rank",
+            "metrics",
+            "ordered_symbols",
+            "candidates",
+            "model_id",
+            "prompt_version",
+            "prompt_hash",
+            "reason",
+            "reasons",
+        ):
+            if name in data:
+                event[name] = data[name]
+        if execution := data.get("execution"):
+            event["execution"] = {
+                k: execution[k]
+                for k in ("state", "reason", "reasons", "close_reason")
+                if k in execution
+            }
+        events.append(event)
+    return {"events": events}
 
 
 def recover(path, now=None):
