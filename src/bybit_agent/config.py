@@ -53,8 +53,23 @@ class PaperSettings(Model):
 class ScheduleSettings(Model):
     close_buffer_seconds: int = Field(default=5, ge=1, le=60)
     candidates: int = Field(default=3, ge=1, le=10)
+    exclude_bases: list[str] = ["BTC", "ETH", "SOL"]
+    analysis_concurrency: int = Field(default=3, ge=1, le=5)
+    ranking_timeout_seconds: int = Field(default=20, ge=1, le=60)
+    rescan_seconds: int = Field(default=300, ge=60, le=3600)
+    display_seconds: int = Field(default=5, ge=1, le=60)
     min_turnover_usdt: Decimal = Field(default=Decimal(10000000), ge=0)
     min_range_pct: Decimal = Field(default=Decimal(1), ge=0)
+
+    @field_validator("exclude_bases")
+    @classmethod
+    def normalized_bases(cls, values):
+        bases = [v.strip().upper() for v in values]
+        if any(not base or "/" in base or ":" in base for base in bases):
+            raise ValueError(
+                "Use base asset names without a quote or settlement currency"
+            )
+        return list(dict.fromkeys(bases))
 
 
 class ExecutionSettings(Model):

@@ -35,6 +35,11 @@ funding_bps_per_8h = 0
 [schedule]
 close_buffer_seconds = 5
 candidates = 3
+exclude_bases = ["BTC", "ETH", "SOL"]
+analysis_concurrency = 3
+ranking_timeout_seconds = 20
+rescan_seconds = 300
+display_seconds = 5
 min_turnover_usdt = 10000000
 min_range_pct = 1
 
