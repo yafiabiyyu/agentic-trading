@@ -7,7 +7,10 @@ Peta Archify lama menggambarkan tiga perintah awal. Lihat [panduan operasi](oper
 |---|---|
 | size | commands.preview → market.universe.instrument → risk.engine.size → risk.calculator.calculate |
 | scan | market.universe.scan → rank |
-| schedule, run-demo | scheduler.schedule → cycle → collect_snapshot → analyze_snapshot |
+| watch | watch.watch → refresh → market.universe.scan → Watchlist.select, lalu exchange.public_stream.stream → consume → Watchlist.update |
+| watch --analyze | watch.analyze_closes → scheduler.entry_event → analyze_candle → collect_snapshot → analyze_snapshot |
+| history | storage.operations.history membuka SQLite dengan mode baca |
+| schedule, run-demo | scheduler.schedule → cycle → entry_event → analyze_candle → collect_snapshot → analyze_snapshot |
 | evaluate, report | evaluation.replay.replay → evaluation.simulator.simulate → risk.engine.assess, kemudian report |
 | preflight | execution.engine.preflight → exchange.demo.DemoReader.account_quote |
 | Demo | execution.engine.submit_entry → exchange.demo.DemoBroker → execution.monitor.monitor → reconcile |
@@ -19,7 +22,7 @@ registrasi, bukan urutan waktu. Klik node untuk detail fungsi dan file sumber.
 Cabang CLI lainnya serta helper dijelaskan di bawah.
 
 Peta ditinjau dari file lokal pada 17 Desember 2026, menggunakan Archify 3.3.5.
-Workspace belum memiliki commit Git. Hash sumber dan rentang simbol ada di
+Diagram dibuat sebelum commit Git awal. Hash sumber dan rentang simbol ada di
 [manifest sumber](../.archify/tree-code-navigation-20261217-153541/source-manifest.json).
 Nama folder artefak historis diawali `tree-`; hasil akhirnya adalah diagram
 architecture untuk membedakan pemanggilan fungsi dari hierarki folder.

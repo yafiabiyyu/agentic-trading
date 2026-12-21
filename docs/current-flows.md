@@ -22,7 +22,7 @@ Diagram menggunakan bahasa Indonesia; kontrol Viewer dan HTML language memakai
 fallback English. File HTML berdiri sendiri dan dapat dibuka lokal; diagram
 detail perlu tetap berada dalam folder yang sama untuk navigasi antarhalaman.
 
-Workspace belum memiliki repository/commit Git. Rujukan pada diagram adalah file
+Diagram dibuat sebelum commit Git awal. Rujukan pada diagram adalah file
 lokal yang ditinjau, bukan bukti commit-pinned Archify. Identitas bytes sumber
 dicatat di [source-manifest.json](../.archify/workflow-mvp-20261217-152524/source-manifest.json).
 Candidate JSON yang dapat diedit berada di folder yang sama dengan diagram.
@@ -45,7 +45,9 @@ serialisasi konfigurasi untuk audit.
   ID harus masih fresh dan tidak bisa digabung dengan `--symbol`/`--account`.
 
 Default satu pair BTC/USDT:USDT. `--symbol "ZEC/USDT:USDT"` mengganti pair untuk
-satu run. Gunakan `schedule --scan --continuous` untuk analisis berkala.
+satu run. Gunakan `schedule --scan --continuous` untuk analisis berkala atau
+[`watch --top 5`](operasi-demo.md#streaming-beberapa-pair) untuk melihat harga
+beberapa pair lewat WebSocket dan memilih apakah Agno ikut menganalisis.
 
 Sumber: [CLI](../src/bybit_agent/cli.py), [settings](../src/bybit_agent/config.py),
 [entry point dan dependency](../pyproject.toml).

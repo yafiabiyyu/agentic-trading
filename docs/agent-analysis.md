@@ -1,4 +1,4 @@
-# Analisis Agno melalui OmniRoute
+# Analisis Agno dengan OpenAI Like melalui OmniRoute
 
 ## Konfigurasi
 
@@ -18,7 +18,8 @@ URL di atas contoh default lokal OmniRoute; sesuaikan host/port instalasimu.
 Gunakan API root `/v1`, bukan `/v1/chat/completions`. Model dipanggil melalui
 Agno `OpenAILike` dan SDK OpenAI Chat Completions. Routing beberapa provider
 ditangani OmniRoute; aplikasi memilih model/route lewat `LLM_MODEL_ID`.
-Alternatif nilai provider: `openai_compatible` atau `openai` untuk OpenAI langsung.
+`openai_like` dan `openai_compatible` memakai adapter yang sama. Untuk OpenAI langsung,
+gunakan `openai` dengan `LLM_BASE_URL` kosong.
 Endpoint remote menggunakan HTTPS; HTTP diterima untuk localhost/loopback.
 URL tidak boleh memuat credential, query, atau fragment.
 
@@ -50,6 +51,9 @@ uv run bybit-agent analyze-once --snapshot-id ID_SNAPSHOT
 Mode snapshot ID tidak mengakses exchange dan tidak menerima `--account` atau
 `--symbol`. Konfigurasi LLM dan storage tetap bisa dipilih dengan `--config`.
 Snapshot yang kedaluwarsa ditolak; gunakan snapshot baru untuk analisis baru.
+Jika jam Bybit sedikit lebih maju saat pengumpulan selesai, aplikasi menunggu
+maksimal dua detik sebelum mencatat waktu lokal. Jika waktu lokal masih tertinggal,
+pengumpulan berhenti dan aplikasi meminta pemeriksaan sinkronisasi jam.
 
 ## Flow dan validasi
 
@@ -122,8 +126,11 @@ model ID yang diminta tidak selalu membuktikan provider upstream aktual.
 Hasil gagal tidak berubah menjadi WAIT dan tidak dipublikasikan ke `decisions`.
 Audit hanya menyimpan error code yang aman, tidak raw provider error,
 API keys, full LLM conversation, atau chain-of-thought. Agno telemetry dimatikan.
-Run yang terputus karena proses dihentikan paksa dapat tertinggal RUNNING;
-recovery scheduler belum diimplementasikan. Tidak ada jalur order execution.
+Run yang terputus bisa tertinggal dalam status `RUNNING`. Perintah `recover` dan
+scheduler menandai analisis yang melewati timeout awal ditambah 60 detik sebagai
+`FAILED` dengan kode `INTERRUPTED`. Perintah `analyze-once` berhenti di jurnal
+keputusan. Untuk mengikuti proses sampai order dan proteksi, lihat
+[panduan pembukaan posisi Demo](entry-demo.md).
 
 Tes protokol menggunakan Agno dan SDK OpenAI asli dengan HTTP mock untuk kedua
 mode JSON, termasuk pemanggilan tools dan keputusan LONG/SHORT/WAIT. Keberhasilan

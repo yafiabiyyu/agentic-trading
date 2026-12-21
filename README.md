@@ -4,18 +4,30 @@ Rancangan MVP agent pengambil keputusan trading untuk Bybit USDT perpetual.
 Agno menjalankan analisis dan keputusan; CCXT mengakses exchange; pandas-ta
 menghitung indikator. Risk engine dan execution engine menjalankan aturan tetap.
 
-**[Panduan Cross, perhitungan leverage, paper trading dan eksekusi Demo](docs/operasi-demo.md)**
+**[Mulai dari pemindaian pasar dan streaming beberapa pair](docs/operasi-demo.md#streaming-beberapa-pair)**
+
+```powershell
+uv run --locked bybit-agent watch --top 5
+```
+
+`watch` memilih kandidat otomatis dan menampilkan harga lewat WebSocket publik.
+Tambahkan `--analyze` untuk meminta keputusan Agno setiap kali candle 15m ditutup.
+Keduanya berjalan sampai Ctrl+C dan tidak mengirim order.
+
+[Contoh membuka dan memantau posisi ZEC di Bybit Demo](docs/entry-demo.md)
+
+[Panduan Cross, perhitungan leverage, paper trading dan eksekusi Demo](docs/operasi-demo.md)
 
 Analisis manual, scanner, scheduler, simulator dan laporan tersedia. Eksekusi
 Bybit Demo memerlukan aktivasi eksplisit. Agent hanya menerima tools baca.
-Project ini belum menjadi repository Git; `data/` dan `dist/` adalah artefak
-runtime/build dan diabaikan dari versioning bila repo dibuat nanti.
+`analyze-once` hanya menghasilkan analisis. `run-demo` dapat mengirim order
+setelah keputusan LONG atau SHORT lolos validasi dan pemeriksaan risiko.
 
 - [Arsitektur, flow, dan kontrak](docs/architecture.md) — rancangan target, bukan deskripsi implementasi
 - [Struktur project dan tanggung jawab modul](docs/project-structure.md)
 - [Tahapan implementasi dan kriteria penerimaan](docs/implementation-plan.md)
 - [Storage candle dan kontrak tools read-only](docs/read-only-tools.md)
-- [Analisis Agno dan konfigurasi OmniRoute](docs/agent-analysis.md)
+- [Analisis Agno dengan OpenAI Like melalui OmniRoute](docs/agent-analysis.md)
 - **[Seluruh flow implementasi dan diagram Archify](docs/current-flows.md)** — acuan perilaku aktual
 - [Entry point, pemanggilan fungsi dan panduan modifikasi](docs/code-navigation.md)
 - [Debug manual dengan VS Code](docs/debugging.md)
@@ -59,7 +71,8 @@ CLI melaporkan saldo USDT, jumlah posisi/order, margin mode, position mode bila
 tersedia dan leverage. Tidak ada perubahan leverage, margin mode atau posisi.
 Mode yang tidak terbukti ditandai `unverified`. Jalur analisis memakai GET.
 Jalur Demo terpisah dapat mengatur leverage dan mengelola order.
-Kegagalan CCXT hanya menampilkan tipe error agar detail autentikasi tidak bocor.
+Kegagalan baca menampilkan jenis error dan, bila tersedia, endpoint serta
+kode respons tanpa parameter atau detail autentikasi.
 
 Konfigurasi: CLI `--symbol` > environment `TRADING_EXCHANGE__SYMBOL` > `.env`
 > TOML terpilih > default. Secret menggunakan alias pada `.env.example`.
@@ -67,14 +80,17 @@ File TOML harus dipilih eksplisit melalui `--config`. Database memakai sqlite3 b
 candle di-upsert, sementara snapshot analisis tetap disimpan utuh. Koleksi
 berikutnya mengambil candle terbaru dengan overlap jika cache sudah lengkap.
 Lima callable tools read-only terhubung ke Agno dengan output Pydantic dan audit
-analysis_runs. Ikuti panduan OmniRoute di atas untuk menambahkan konfigurasi LLM,
-lalu jalankan `uv run bybit-agent analyze-once --config configs/demo.example.toml`.
+analysis_runs. Ikuti [panduan OpenAI Like dan OmniRoute](docs/agent-analysis.md) untuk mengisi
+konfigurasi LLM di `.env`. Jalankan `uv run bybit-agent analyze-once --symbol "ZEC/USDT:USDT"`
+untuk menganalisis ZEC tanpa mengirim order.
 
 ## Analisis dan operasi
 
 ```powershell
 uv run bybit-agent size --symbol "ZEC/USDT:USDT" --capital 1000 --entry 600 --stop 594 --target 620
 uv run bybit-agent scan
+uv run bybit-agent watch --top 5 --seconds 30
+uv run bybit-agent history --limit 10
 uv run bybit-agent schedule --scan --paper
 uv run bybit-agent evaluate
 uv run bybit-agent report
@@ -104,6 +120,8 @@ flowchart TD
     AG -->|Chat Completions| LLM[OmniRoute gateway<br/>OpenAI-compatible]
     RUN -->|EntryDecision valid| DB
     SCAN[scan] --> SCH[schedule / run-demo]
+    SCAN --> WATCH[watch / WebSocket publik multi-pair]
+    WATCH -->|--analyze dan candle 15m ditutup| COL
     SCH --> COL
     COL --> RUN
     DB --> PAPER[evaluate] --> REPORT[report]
@@ -124,6 +142,7 @@ peta tugas-modifikasi di `CLAUDE.md`.
 src/bybit_agent/
 ├── cli.py            # main dan dispatch ke commands.py
 ├── scheduler.py      # event candle, deduplikasi dan loop
+├── watch.py          # pemindaian ulang, pemantauan harga dan antrean Agno
 ├── config.py         # pydantic-settings, prioritas sumber, validasi LLM URL
 ├── domain/models.py  # Candle, Frame, TrendContext, Snapshot (schema v3)
 ├── exchange/         # reader CCXT dan broker khusus Demo

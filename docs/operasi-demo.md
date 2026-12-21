@@ -59,6 +59,93 @@ diukur dari ekuitas pertama yang tercatat pada hari UTC oleh jalur Demo. Pelangg
 yang teramati saat cek entry mengunci entry berikutnya sampai hari UTC baru.
 Perpindahan saldo eksternal dapat memengaruhi angka ini. Gunakan akun Demo khusus.
 
+## Streaming beberapa pair
+
+Jalankan salah satu perintah berikut dari root project.
+
+```powershell
+uv run --locked bybit-agent scan --top 5
+uv run --locked bybit-agent watch --top 5 --seconds 30
+uv run --locked bybit-agent watch --top 5
+uv run --locked bybit-agent watch --top 5 --analyze
+```
+
+| Perintah | Kapan bekerja | Hasil |
+|---|---|---|
+| `scan` | Sekali | Peringkat kandidat dan metrik pasar |
+| `watch` | Terus sampai Ctrl+C atau batas `--seconds` | Harga beberapa pair sekaligus, tanpa LLM dan tanpa menulis SQLite |
+| `watch --analyze` | Saat Bybit mengonfirmasi penutupan candle 15m sesudah langganan dimulai | Satu analisis Agno per simbol dan waktu penutupan, disimpan ke SQLite |
+| `schedule --scan --continuous` | Langsung, kemudian setiap penutupan 15m | Pemindaian dan analisis berkala via REST |
+
+Semua perintah di atas hanya membaca dari Bybit. Opsi `--analyze` menggunakan
+kuota provider OpenAI Like. **Banyak pair yang dipantau tetap terpisah dari
+batas satu posisi Demo.** Eksekusi hanya ada di jalur Demo dengan konfirmasi.
+
+1. [Scanner](../src/bybit_agent/market/universe.py) menyaring perpetual linear USDT
+   aktif berdasarkan turnover, rentang 24 jam dan spread. Urutan utama memakai
+   turnover. Pair yang lolos bisa kurang dari nilai `--top`. Daftar ini mencakup
+   seluruh jenis aset yang memenuhi filter kontrak tersebut.
+2. [Pemantau](../src/bybit_agent/watch.py) memakai tiga kandidat secara default.
+   Gunakan `--top 1` sampai `--top 10`. Bagian `[schedule]` di
+   [TOML](../configs/demo.example.toml) mengatur `candidates`,
+   `rescan_seconds` (300) dan `display_seconds` (5). Pemindaian ulang yang
+   berhasil memperbarui langganan. Kandidat yang keluar juga dikeluarkan dari
+   antrean analisis yang belum dimulai. Jika pemindaian gagal sementara, bot
+   mempertahankan daftar sebelumnya dan menampilkan `SCAN_FAILED`.
+3. Satu [WebSocket publik](../src/bybit_agent/exchange/public_stream.py) menerima
+   [kline 15m](https://bybit-exchange.github.io/docs/v5/websocket/public/kline)
+   untuk semua kandidat. Harga `LAST` dan perubahan `15M` terhadap pembukaan
+   candle dapat berubah sampai penutupan. `UTC` menunjukkan waktu pesan Bybit.
+   `PENDING` berarti menunggu data, `LIVE` berarti data diterima, dan `STALE`
+   berarti tidak ada pembaruan selama lebih dari 90 detik. Gunakan `--json`
+   untuk data terstruktur. Output yang dialihkan ke file otomatis memakai JSON.
+4. Saat koneksi terputus, bot menampilkan `RECONNECTING`, menyambung kembali
+   dan mendaftarkan ulang semua topik. Koneksi mengikuti
+   [panduan Bybit](https://bybit-exchange.github.io/docs/v5/ws/connect).
+   Bot tidak menjalankan analisis retrospektif bila konfirmasi penutupan terlewat.
+5. Hanya `--analyze` yang memasukkan `CANDLE_CLOSED` ke antrean. Setelah buffer
+   lima detik, bot memeriksa ulang candle terakhir via REST dan mengambil 500
+   candle tertutup per timeframe 15m, 1h dan 4h. Ketidaksesuaian waktu ditandai
+   `MISSED`. Agno bekerja bergiliran agar permintaan model tidak menumpuk.
+   Harga semua kandidat tetap diperbarui saat model memproses satu pair.
+
+**Gunakan `watch` tanpa `--analyze` untuk mendampingi `run-demo`.**
+`watch --analyze`, `schedule` dan `run-demo` berbagi kunci simbol dan waktu
+penutupan di database yang sama. Jika dijalankan bersamaan, proses pertama
+memproses candle dan proses berikutnya menerima `DUPLICATE`.
+
+Jika Windows mengunci `bybit-agent.exe` karena proses lama masih berjalan,
+gunakan `uv run --locked --isolated bybit-agent watch --top 5` di terminal lain.
+Opsi `--isolated` memisahkan lingkungan Python. Path database tetap mengikuti
+konfigurasi. Untuk memperbarui lingkungan utama setelah proses lama berhenti,
+jalankan `uv sync --locked`.
+
+## Memeriksa riwayat siklus
+
+```powershell
+uv run --locked bybit-agent history --limit 20
+uv run --locked bybit-agent history --symbol "ETH/USDT:USDT" --limit 5
+```
+
+`history` hanya membaca tabel `events` di SQLite. Hasil diurutkan dari candle
+terbaru dalam UTC. Periksa `action` untuk keputusan dan `execution.state` serta
+`execution.reasons` untuk hasil jalur Demo. Sebuah analisis bisa `SUCCEEDED`
+walau entry `REJECTED`. Riwayat ini tidak mencakup `analyze-once` manual.
+
+Event baru yang gagal mencatat `stage` dan `error_type`. Validasi data dapat
+menampilkan nama skema, field dan jenis kesalahan. Kegagalan Agno yang sudah
+memiliki jurnal mencantumkan `run_id` dan `error_code`. Misalnya,
+`PROVIDER_RUN_INCOMPLETE` berarti model tidak menyelesaikan analisis meski
+harga pasar mungkin tetap diperbarui. Event lama tetap memiliki detail aslinya.
+
+Saat GET menerima HTTP 429 atau kode Bybit 10006, pembaca dapat mencoba kembali
+maksimal dua kali dengan jeda satu dan dua detik. Bot memperhitungkan jeda dari
+server dan melewatkan percobaan cepat bila perlu menunggu lebih dari lima detik.
+HTTP 403 menghentikan percobaan otomatis. Periksa [kode error](https://bybit-exchange.github.io/docs/v5/error)
+dan [batas akses Bybit](https://bybit-exchange.github.io/docs/v5/rate-limit).
+`read_retries` menunjukkan jumlah percobaan ulang. Mekanisme ini tidak mengulang
+perintah order, perubahan leverage atau polling broker untuk posisi aktif.
+
 ## Scan, jadwal dan simulasi
 
 ```powershell
@@ -89,6 +176,20 @@ uv run bybit-agent recover
 - `recover` menandai run analisis yang melewati timeout aslinya ditambah 60 detik
   sebagai gagal. Event lama tetap terkunci. Rekonsiliasi order punya jalur tersendiri.
 
+### Menghentikan mode continuous
+
+Tekan **Ctrl+C** sekali di terminal. `schedule --continuous` dan
+`run-demo --continuous` menampilkan `STOPPED` dengan alasan `CTRL_C` dan keluar
+dengan kode 0. Bila bot sedang menunggu candle, hasil siklus terakhir tetap sama.
+Jika satu siklus sedang diproses, jurnal menandainya `INTERRUPTED`. Bot tetap
+mencegah entry ulang untuk simbol dan penutupan candle yang sama.
+
+**Ctrl+C menghentikan pemantauan lokal.** Bot tidak mengirim permintaan penutupan
+posisi atau pembatalan order saat dihentikan. Order yang sudah terkirim bisa
+tetap terisi. Untuk mengecek transaksi Demo yang masih aktif, jalankan
+`uv run bybit-agent reconcile`. Gunakan konfigurasi database yang sama.
+Lihat [langkah pemulihan](#siklus-eksekusi-demo) untuk melanjutkan pemantauan.
+
 Simulasi memakai pembukaan menit penuh berikutnya setelah publikasi dan hanya
 menilai candle 1m yang sudah tertutup. Data 1m dan aturan instrumen tersimpan
 di `evaluation_inputs`. Angka historis menggunakan spesifikasi yang tersedia
@@ -112,7 +213,11 @@ untuk menilai performa. Nilai tanpa pembagi yang valid ditampilkan sebagai null.
 
 ## Siklus eksekusi Demo
 
-`diagnose`, `snapshot`, `size`, `preflight`, `analyze-once`, `schedule`, `scan`,
+Untuk satu siklus ZEC, ikuti [panduan pembukaan posisi](entry-demo.md).
+Panduan tersebut memuat aktivasi sementara di PowerShell, contoh deviasi harga
+dan cara mengenali posisi dengan SL dan TP yang sudah terverifikasi.
+
+`diagnose`, `snapshot`, `size`, `preflight`, `analyze-once`, `schedule`, `scan`, `watch`, `history`,
 `evaluate`, `report`, `recover` dan `reconcile` tanpa konfirmasi tidak mengirim order.
 Untuk mengaktifkan penulisan Demo gunakan `TRADING_EXECUTION__DEMO_ENABLED=true`
 di environment atau `[execution] demo_enabled = true` dalam TOML yang dipilih,
