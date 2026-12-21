@@ -38,6 +38,7 @@ def instrument(market, client):
 
 
 def rank(settings, markets, tickers):
+    excluded = set(settings.schedule.exclude_bases)
     symbols = {
         m["id"]: m["symbol"]
         for m in markets.values()
@@ -46,6 +47,7 @@ def rank(settings, markets, tickers):
         and m["linear"]
         and m["settle"] == "USDT"
         and m["quote"] == "USDT"
+        and (m.get("base") or m["symbol"].split("/")[0]).upper() not in excluded
     }
     results = {}
     for row in tickers:
@@ -68,6 +70,7 @@ def rank(settings, markets, tickers):
                     v.is_finite() and v > 0 for v in (bid, ask, high, low, turnover)
                 )
                 or ask < bid
+                or high < low
             ):
                 continue
             spread = 10000 * (ask / bid - 1)
@@ -86,9 +89,25 @@ def rank(settings, markets, tickers):
             "turnover_usdt": turnover,
             "spread_bps": spread,
         }
+    # Equal ordinal weight for liquidity, movement and tight spreads. Ties share a rank.
+    rows = list(results.values())
+    for row in rows:
+        row["screen_rank_sum"] = 0
+    for field, reverse in (
+        ("turnover_usdt", True),
+        ("range_pct", True),
+        ("spread_bps", False),
+    ):
+        prior = None
+        for index, row in enumerate(
+            sorted(rows, key=lambda r: r[field], reverse=reverse), 1
+        ):
+            if row[field] != prior:
+                position = index
+                prior = row[field]
+            row["screen_rank_sum"] += position
     return sorted(
-        results.values(),
-        key=lambda r: (-r["turnover_usdt"], -r["range_pct"], r["symbol"]),
+        rows, key=lambda r: (r["screen_rank_sum"], r["spread_bps"], r["symbol"])
     )[: settings.schedule.candidates]
 
 
