@@ -50,12 +50,16 @@ def preflight(settings, venue, *, record=False):
     }
 
 
-def check_entry(settings, venue, decision):
+def check_entry(settings, venue, decision, *, record_daily=True):
     path = settings.storage.database_path
     account, quote = venue.account_quote()
     now = utcnow()
     account.daily_blocked = daily_limit(
-        path, now, account.equity, settings.risk.daily_loss_equity_fraction
+        path,
+        now,
+        account.equity,
+        settings.risk.daily_loss_equity_fraction,
+        record=record_daily,
     )
     verdict = assess(settings, decision, venue.rules, account, quote, now)
     check = {

@@ -1,4 +1,5 @@
 import json
+import sys
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal as D
 from types import SimpleNamespace
@@ -422,6 +423,272 @@ def test_scan_filters_contracts_spread_and_limits(settings):
     assert [r["symbol"] for r in rank(settings, markets, rows)] == ["D"]
 
 
+def test_screen_balances_liquidity_range_and_spread_after_exclusions(settings):
+    names = ("BTC", "ETH", "SOL", "XRP", "SUI", "LINK")
+    markets = {
+        base: {
+            "id": base,
+            "base": base,
+            "symbol": f"{base}/USDT:USDT",
+            "active": True,
+            "swap": True,
+            "linear": True,
+            "quote": "USDT",
+            "settle": "USDT",
+        }
+        for base in names
+    }
+    rows = [
+        {
+            "symbol": base,
+            "bid1Price": "100",
+            "ask1Price": "100.01",
+            "highPrice24h": 140,
+            "lowPrice24h": 100,
+            "turnover24h": 1000000000,
+        }
+        for base in names
+    ]
+    rows[3].update(ask1Price="100.09", highPrice24h=102, turnover24h=500000000)
+    rows[4].update(highPrice24h=115, turnover24h=60000000)
+    rows[5].update(highPrice24h=110, turnover24h=40000000, ask1Price="100.05")
+    selected = rank(settings, markets, rows)
+    assert [r["symbol"].split("/")[0] for r in selected] == ["SUI", "LINK", "XRP"]
+    assert rank(settings, markets, rows[:3]) == []
+    settings.schedule.exclude_bases = []
+    assert rank(settings, markets, rows) == rank(settings, markets, reversed(rows))
+    assert rank(settings, markets, rows)[0]["symbol"] == "BTC/USDT:USDT"
+
+
+@pytest.fixture
+def shortlist(settings, monkeypatch):
+    from bybit_agent import opportunities, scheduler
+    from bybit_agent.agent.ranking import rank_opportunities
+
+    settings.execution.demo_enabled = True
+    symbols = ["XRP/USDT:USDT", "SUI/USDT:USDT", "LINK/USDT:USDT"]
+    candidates = [
+        {"symbol": s, "turnover_usdt": D(20000000), "range_pct": D(5)} for s in symbols
+    ]
+    markets = SimpleNamespace(fetch_time=lambda: scheduler.PERIOD + 5000)
+    state = SimpleNamespace(
+        symbols=symbols,
+        venues={},
+        brokers=[],
+        analyzed=[],
+        ranked=[],
+        output=[],
+        actions=["LONG", "SHORT", "WAIT"],
+        choice="SELECT",
+        delayed=False,
+        rows=candidates,
+        markets=markets,
+    )
+    for sym in symbols:
+        v = Venue()
+        v.rules.symbol = sym
+        v.client = SimpleNamespace(read_retries=0)
+        state.venues[sym] = v
+
+    def snapshot(symbol):
+        frame = SimpleNamespace(
+            candles=[SimpleNamespace(timestamp_ms=0, close=D(100))],
+            indicators={"ema_20": 101, "ema_200": 99, "rsi_14": 50, "atr_14": 2},
+        )
+        return SimpleNamespace(
+            symbol=symbol, frames={tf: frame for tf in ("15m", "1h", "4h")}
+        )
+
+    async def analyze(scoped, sid):
+        symbol = scoped.exchange.symbol
+        state.analyzed.append(symbol)
+        action = state.actions[symbols.index(symbol)]
+        if action == "FAILED":
+            raise ValueError("sensitive-value")
+        if action == "WAIT":
+            d = plan(action, None, None, None)
+        elif action == "SHORT":
+            d = plan("SHORT", stop="102", target="96")
+        else:
+            d = plan()
+        if action == "EXPIRED":
+            d.created_at -= timedelta(minutes=2)
+            d.valid_until -= timedelta(minutes=2)
+        d.decision_id = symbol
+        d.symbol = symbol
+        d.snapshot_id = sid
+        return {"decision": d.model_dump(mode="json")}
+
+    async def compare(message, stream):
+        options = json.loads(message)["candidates"]
+        state.ranked.append(options)
+        assert "equity" not in message and "leverage" not in message
+        order = [symbols[1], symbols[0]]
+        if state.choice == "INVALID":
+            order = [symbols[2], symbols[0]]
+        if state.choice == "TIMEOUT":
+            raise TimeoutError
+        if state.delayed:
+            state.venues[symbols[1]].quote.ask = D(105)
+            state.venues[symbols[1]].quote.bid = D(105)
+        return SimpleNamespace(
+            status="COMPLETED",
+            content={
+                "action": "WAIT" if state.choice == "WAIT" else "SELECT",
+                "ordered_symbols": order,
+                "reason_summary": "Momentum lebih kuat dan risiko lebih terkendali.",
+            },
+        )
+
+    async def ranker(s, proposals):
+        return await rank_opportunities(
+            s, proposals, agent_factory=lambda _: SimpleNamespace(arun=compare)
+        )
+
+    def broker(scoped, *, confirmed, markets_from):
+        assert confirmed and markets_from is markets
+        assert len(state.analyzed) >= len(state.rows)
+        symbol = scoped.exchange.symbol
+        state.brokers.append(symbol)
+        return state.venues[symbol]
+
+    monkeypatch.setattr(
+        scheduler, "BybitReader", lambda _: SimpleNamespace(client=markets)
+    )
+    monkeypatch.setattr(scheduler, "scan", lambda *_: state.rows)
+    monkeypatch.setattr(
+        scheduler, "DemoReader", lambda s, **kw: state.venues[s.exchange.symbol]
+    )
+    monkeypatch.setattr(scheduler, "DemoBroker", broker)
+    monkeypatch.setattr(
+        scheduler,
+        "collect_snapshot",
+        lambda reader, path: snapshot(reader.rules.symbol),
+    )
+    monkeypatch.setattr(scheduler, "save_snapshot", lambda path, snap: snap.symbol)
+    monkeypatch.setattr(opportunities, "load_snapshot", lambda path, sid: snapshot(sid))
+    monkeypatch.setattr(scheduler, "analyze_snapshot", analyze)
+    monkeypatch.setattr(opportunities, "rank_opportunities", ranker)
+    monkeypatch.setattr(
+        scheduler, "monitor", lambda s, v, item, emit: scheduler.summary(item)
+    )
+
+    def run(preview=False):
+        return scheduler.cycle(
+            settings,
+            scheduler.PERIOD,
+            scanner=True,
+            demo=not preview,
+            confirmed=not preview,
+            preview_ranking=preview,
+            emit=state.output.append,
+        )
+
+    state.run = run
+    return state
+
+
+def test_ranking_chooses_later_short_only_and_persists_winner(settings, shortlist):
+    from bybit_agent.storage.operations import history
+
+    a, b, c = shortlist.symbols
+    result = shortlist.run()
+    assert result[-1]["selected_symbol"] == b and result[-1]["ordered_symbols"] == [
+        b,
+        a,
+    ]
+    assert result[1]["rank"] == 1 and result[0]["rank"] == 2
+    assert "rank" not in result[2] and result[2]["action"] == "WAIT"
+    assert {r["symbol"] for r in shortlist.ranked[0]} == {a, b}
+    assert all(D(r["net_reward_risk"]) == 2 for r in shortlist.ranked[0])
+    assert shortlist.brokers == [b]
+    assert (
+        len(shortlist.venues[b].sent) == 1 and shortlist.venues[b].sent[0][1] == "Sell"
+    )
+    assert not any(shortlist.venues[x].leverages for x in (a, c))
+    path = settings.storage.database_path
+    assert history(path, b)["events"][0]["selected"]
+    assert history(path)["events"][0]["selected_symbol"] == b
+
+
+@pytest.mark.parametrize(
+    "choice,status", [("INVALID", "FAILED"), ("WAIT", "WAIT"), ("TIMEOUT", "FAILED")]
+)
+def test_invalid_ranking_or_abstention_never_submits(shortlist, choice, status):
+    shortlist.choice = choice
+    row = shortlist.run()[-1]
+    assert row["status"] == status and not shortlist.brokers
+    if status == "FAILED":
+        assert row["error_code"] in ("INVALID_RANKING", "RANKING_TIMEOUT")
+    assert "selected_symbol" not in row
+
+
+def test_ranking_revalidates_price_and_never_falls_back(shortlist):
+    shortlist.delayed = True
+    result = shortlist.run()
+    assert result[-1]["execution"] == {
+        "state": "REJECTED",
+        "reasons": ["ENTRY_DEVIATION"],
+    }
+    assert len(shortlist.brokers) == 1
+    assert all(not v.sent and not v.leverages for v in shortlist.venues.values())
+    shortlist.rows = shortlist.rows[1:]
+    assert shortlist.run()[0]["status"] == "DUPLICATE"
+    assert len(shortlist.brokers) == 1
+
+
+def test_dry_run_reads_only_and_does_not_consume_real_scan(settings, shortlist):
+    assert shortlist.run(preview=True)[-1]["selected_symbol"] == shortlist.symbols[1]
+    assert not shortlist.brokers
+    with database(settings.storage.database_path) as con:
+        for table in ("execution_intents", "daily_limits"):
+            assert not con.execute(f"SELECT 1 FROM {table}").fetchone()
+    assert shortlist.run()[-1]["status"] == "SELECTED"
+    assert len(shortlist.brokers) == 1
+
+
+def test_scan_skips_expired_failed_rejected_and_empty(shortlist):
+    shortlist.actions = ["EXPIRED", "FAILED", "LONG"]
+    shortlist.venues[shortlist.symbols[2]].quote.ask = D(102)
+    shortlist.venues[shortlist.symbols[2]].quote.bid = D(102)
+    result = shortlist.run()
+    assert result[0]["reasons"] == ["EXPIRED"]
+    assert result[1]["status"] == "FAILED"
+    assert result[2]["reasons"] == ["ENTRY_DEVIATION"]
+    assert "sensitive-value" not in str(result)
+    assert not shortlist.ranked and not shortlist.brokers
+    shortlist.rows = []
+    assert shortlist.run(preview=True)[-1]["status"] == "WAIT"
+
+
+def test_only_eligible_candidate_has_no_extra_llm_call(shortlist):
+    shortlist.actions = ["WAIT", "SHORT", "FAILED"]
+    result = shortlist.run()
+    assert result[-1]["reason"] == "ONLY_ELIGIBLE_CANDIDATE"
+    assert not shortlist.ranked and shortlist.brokers == [shortlist.symbols[1]]
+
+
+def test_new_bar_invalidates_entire_selection(shortlist):
+    from bybit_agent import scheduler
+
+    shortlist.markets.fetch_time = lambda: 2 * scheduler.PERIOD
+    result = shortlist.run()
+    assert result[-1]["execution"]["reasons"] == ["CANDLE_ROLLED"]
+    assert not shortlist.brokers
+
+
+@pytest.mark.parametrize(
+    "options",
+    [["--top", "5"], ["--dry-run"], ["--scan", "--dry-run", "--confirm-demo"]],
+)
+def test_ambiguous_demo_cli_options_are_rejected(monkeypatch, options):
+    from bybit_agent.commands import parse_args
+
+    monkeypatch.setattr(sys, "argv", ["bybit-agent", "run-demo", *options])
+    with pytest.raises(SystemExit, match="2"):
+        parse_args()
+
+
 def test_outage_recovery_and_forced_close(settings, monkeypatch):
     v = Venue()
     d = plan()
@@ -444,6 +711,73 @@ def test_outage_recovery_and_forced_close(settings, monkeypatch):
     assert v.sent[-1][-1] == {"close": True}
 
 
+@pytest.mark.parametrize("mode", ["schedule", "run-demo", "monitor"])
+def test_ctrl_c_stops_continuous_cli_without_new_order(settings, monkeypatch, mode):
+    from bybit_agent import cli, scheduler
+    from bybit_agent.execution import monitor
+
+    command = "run-demo" if mode == "monitor" else mode
+    args = ["bybit-agent", command, "--continuous"]
+    if command == "run-demo":
+        args.append("--confirm-demo")
+    settings.execution.demo_enabled = True
+    monkeypatch.setattr(sys, "argv", args)
+    monkeypatch.setattr(cli, "load_settings", lambda *args, **kwargs: settings)
+    messages = []
+    monkeypatch.setattr(cli, "emit", messages.append)
+    client = SimpleNamespace(fetch_time=lambda: scheduler.PERIOD + 10000)
+    monkeypatch.setattr(
+        scheduler, "BybitReader", lambda _: SimpleNamespace(client=client)
+    )
+    venue = Venue()
+    monkeypatch.setattr(scheduler, "DemoBroker", lambda *a, **kw: venue)
+    sleeps = []
+
+    def interrupt(seconds):
+        sleeps.append(seconds)
+        raise KeyboardInterrupt
+
+    if mode == "monitor":
+        intent = submit_entry(settings, venue, plan())
+        venue.fill()
+        monkeypatch.setattr(
+            monitor, "time", SimpleNamespace(time=lambda: 0, sleep=interrupt)
+        )
+    else:
+        monkeypatch.setattr(
+            scheduler, "cycle", lambda *a, **kw: [{"status": "SUCCEEDED"}]
+        )
+        monkeypatch.setattr(scheduler, "time", SimpleNamespace(sleep=interrupt))
+
+    cli.main()
+    assert len(sleeps) == 1
+    assert messages[-1]["status"] == "STOPPED"
+    assert messages[-1]["reason"] == "CTRL_C"
+    assert ("reconcile" in messages[-1].get("hint", "")) == (command == "run-demo")
+    assert not venue.cancelled
+    if mode == "monitor":
+        current = active(settings.storage.database_path)
+        assert current["id"] == intent["id"] and current["state"] == "PROTECTED"
+        assert len(venue.sent) == 1  # Only the fixture entry, no close.
+    else:
+        assert not venue.sent
+        assert sleeps == [895]  # Next close plus the five-second buffer.
+
+
+def test_interrupted_cycle_keeps_candle_claim(settings, monkeypatch):
+    from bybit_agent import scheduler
+
+    def interrupt(_, **kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(scheduler, "BybitReader", interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        scheduler.cycle(settings, scheduler.PERIOD)
+    with database(settings.storage.database_path) as con:
+        assert con.execute("SELECT status FROM events").fetchone()[0] == "INTERRUPTED"
+    assert scheduler.cycle(settings, scheduler.PERIOD)[0]["status"] == "DUPLICATE"
+
+
 def test_demo_schedule_verifies_before_trade_and_skips_duplicates(
     settings, monkeypatch
 ):
@@ -455,12 +789,16 @@ def test_demo_schedule_verifies_before_trade_and_skips_duplicates(
     snapshot = SimpleNamespace(
         frames={"15m": SimpleNamespace(candles=[SimpleNamespace(timestamp_ms=0)])}
     )
-    monkeypatch.setattr(
-        scheduler, "BybitReader", lambda s: SimpleNamespace(market=lambda: None)
-    )
+    v.client = SimpleNamespace(read_retries=0)
+    monkeypatch.setattr(scheduler, "DemoReader", lambda s, **kwargs: v)
     monkeypatch.setattr(scheduler, "collect_snapshot", lambda reader, path: snapshot)
     monkeypatch.setattr(scheduler, "save_snapshot", lambda path, snap: "s")
-    monkeypatch.setattr(scheduler, "DemoBroker", lambda s, confirmed: v)
+
+    def broker(s, confirmed, markets_from):
+        assert confirmed and markets_from is v.client
+        return v
+
+    monkeypatch.setattr(scheduler, "DemoBroker", broker)
 
     async def analyze(s, sid):
         return {"decision": plan().model_dump(mode="json")}

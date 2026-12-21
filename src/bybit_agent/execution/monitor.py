@@ -59,13 +59,12 @@ def monitor(settings, venue, item, emit):
                     result = pending.result()
                 except Exception:  # noqa: BLE001 - a failed review must not stop protection polling
                     result = {"status": "REVIEW_FAILED"}
-                finish_event(
-                    path,
-                    "review",
-                    item["symbol"],
-                    review_ms,
-                    {"status": result["status"]},
-                )
+                review = {"status": result["status"]}
+                if result.get("review"):
+                    review["action"] = result["review"]["action"]
+                if result.get("error_type"):
+                    review["error_type"] = result["error_type"]
+                finish_event(path, "review", item["symbol"], review_ms, review)
                 emit(
                     {
                         "intent": ident,

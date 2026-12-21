@@ -2,17 +2,24 @@
 
 import asyncio
 import time
+from contextlib import contextmanager
 
-from bybit_agent.agent.analysis import analyze_snapshot
+from bybit_agent.agent.analysis import (
+    AnalysisError,
+    analyze_snapshot,
+    quiet_provider_logs,
+)
 from bybit_agent.agent.factory import validate_llm_settings
+from bybit_agent.diagnostics import error_details
 from bybit_agent.domain.trading import Decision
 from bybit_agent.evaluation.replay import replay
-from bybit_agent.exchange.bybit_ccxt import BybitReader
-from bybit_agent.exchange.demo import DemoBroker
+from bybit_agent.exchange.bybit_ccxt import BybitReader, BybitReadLimit
+from bybit_agent.exchange.demo import DemoBroker, DemoReader
 from bybit_agent.execution.engine import preflight, submit_entry
 from bybit_agent.execution.monitor import monitor, resume, summary
 from bybit_agent.market.snapshots import collect_snapshot
 from bybit_agent.market.universe import scan
+from bybit_agent.opportunities import Candidate, choose
 from bybit_agent.storage.database import save_snapshot
 from bybit_agent.storage.intents import active
 from bybit_agent.storage.operations import claim, finish_event, recover
@@ -26,58 +33,239 @@ def for_symbol(settings, symbol):
     )
 
 
+@contextmanager
+def entry_event(settings, close_ms, mode, *, kind="entry"):
+    """Keep the same durable symbol/close claim across polling and streaming."""
+    path = settings.storage.database_path
+    symbol = settings.exchange.symbol
+    event = {"symbol": symbol, "close_ms": close_ms, "mode": mode}
+    if not claim(path, kind, symbol, close_ms):
+        yield {**event, "status": "DUPLICATE"}
+        return
+    event.update(status="FAILED", stage="market")
+    try:
+        yield event
+    except (KeyboardInterrupt, asyncio.CancelledError):
+        event["status"] = "INTERRUPTED"
+        raise
+    except Exception as exc:  # noqa: BLE001 - isolate per-symbol failures without raw data
+        event.update(status="FAILED", **error_details(exc))
+        if isinstance(exc, AnalysisError) and exc.error_code:
+            event["error_code"] = exc.error_code
+            if exc.run_id:
+                event["run_id"] = exc.run_id
+        if mode == "demo" and active(path):
+            event["status"] = "RECOVERY_REQUIRED"
+    else:
+        event.pop("stage", None)
+    finally:
+        finish_event(path, kind, symbol, close_ms, event)
+
+
+async def candle_snapshot(settings, event, reader):
+    path = settings.storage.database_path
+    event["stage"] = "snapshot"
+    snap = await asyncio.to_thread(collect_snapshot, reader, path)
+    if reader.client.read_retries:
+        event["read_retries"] = reader.client.read_retries
+    if snap.frames["15m"].candles[-1].timestamp_ms + PERIOD != event["close_ms"]:
+        event["status"] = "MISSED"
+        return None
+    event["stage"] = "save_snapshot"
+    return await asyncio.to_thread(save_snapshot, path, snap)
+
+
+async def analyze_candle(settings, event, *, reader=None, markets_from=None, sid=None):
+    """Keep all REST I/O off the WebSocket loop. Only closed bars reach Agno."""
+    if sid is None:
+        if reader is None:
+            reader = BybitReader(settings, markets_from=markets_from)
+            await asyncio.to_thread(reader.market)
+        sid = await candle_snapshot(settings, event, reader)
+        if sid is None:
+            return None
+    event["stage"] = "analysis"
+    out = await analyze_snapshot(settings, sid)
+    event["stage"] = "decision"
+    decision = Decision.model_validate(out["decision"])
+    if decision.symbol != settings.exchange.symbol or decision.snapshot_id != sid:
+        raise ValueError("Decision source mismatch")
+    event.update(
+        status="SUCCEEDED", decision_id=decision.decision_id, action=decision.action
+    )
+    return decision
+
+
+async def analyze_shortlist(settings, close_ms, rows, markets, preview):
+    # Serialize exchange requests but overlap independent LLM calls within the plan TTL.
+    reads = asyncio.Lock()
+    workers = asyncio.Semaphore(settings.schedule.analysis_concurrency)
+    pause = asyncio.Event()
+
+    async def analyze(row):
+        scoped = for_symbol(settings, row["symbol"])
+        async with workers:
+            with entry_event(
+                scoped,
+                close_ms,
+                "preview" if preview else "demo",
+                kind="preview" if preview else "entry",
+            ) as event:
+                item = Candidate(scoped, row, event)
+                if event["status"] == "DUPLICATE":
+                    return item
+                async with reads:
+                    if pause.is_set():
+                        event.update(status="BLOCKED", reasons=["SCAN_PAUSED"])
+                        return item
+                    try:
+                        item.reader = await asyncio.to_thread(
+                            DemoReader, scoped, markets_from=markets
+                        )
+                        event["stage"] = "preflight"
+                        check = await asyncio.to_thread(
+                            preflight, scoped, item.reader, record=not preview
+                        )
+                        if not check["ready"]:
+                            event.update(status="BLOCKED", reasons=check["reasons"])
+                            return item
+                        sid = await candle_snapshot(scoped, event, item.reader)
+                    except BybitReadLimit:
+                        pause.set()
+                        raise
+                if sid is not None:
+                    item.decision = await analyze_candle(scoped, event, sid=sid)
+            return item
+
+    # Keep the shared loggers disabled until every overlapping analysis has finished.
+    with quiet_provider_logs():
+        async with asyncio.TaskGroup() as group:
+            tasks = [group.create_task(analyze(row)) for row in rows]
+    return [task.result() for task in tasks]
+
+
+def execute(settings, decision, markets, event, confirmed, emit):
+    event["stage"] = "entry"
+    venue = DemoBroker(settings, confirmed=confirmed, markets_from=markets)
+    intent = submit_entry(settings, venue, decision)
+    emit(summary(intent))
+    event["stage"] = "monitor"
+    event["execution"] = monitor(settings, venue, intent, emit)
+
+
+def ranked_cycle(settings, close_ms, rows, markets, *, preview, confirmed, emit):
+    path = settings.storage.database_path
+    mode = "preview" if preview else "demo"
+    kind = "ranking_preview" if preview else "ranking"
+    items = []
+    # A second scan of the same close must not submit a different pair after a restart.
+    with entry_event(for_symbol(settings, "*"), close_ms, mode, kind=kind) as batch:
+        if batch["status"] == "DUPLICATE":
+            return [batch]
+        batch.update(stage="shortlist", candidates=[row["symbol"] for row in rows])
+        emit({"shortlist": batch["candidates"], "mode": mode})
+        items = asyncio.run(
+            analyze_shortlist(settings, close_ms, rows, markets, preview)
+        )
+        batch["stage"] = "risk"
+        try:
+            if any(
+                item.event.get("error_type") == "RateLimitExceeded" for item in items
+            ):
+                batch.update(status="BLOCKED", reasons=["READ_LIMIT"])
+                winner = None
+            else:
+                winner = choose(settings, items, batch, preview=preview)
+        finally:
+            for item in items:
+                if item.event["status"] != "DUPLICATE":
+                    finish_event(
+                        path,
+                        "preview" if preview else "entry",
+                        item.settings.exchange.symbol,
+                        close_ms,
+                        item.event,
+                    )
+        batch.pop("stage", None)
+        finish_event(path, kind, "*", close_ms, batch)
+        emit({"opportunity_ranking": dict(batch)})
+        if winner and not preview:
+            batch["stage"] = "close_check"
+            if markets.fetch_time() // PERIOD * PERIOD != close_ms:
+                batch["execution"] = {"state": "REJECTED", "reasons": ["CANDLE_ROLLED"]}
+            else:
+                execute(
+                    winner.settings, winner.decision, markets, batch, confirmed, emit
+                )
+            winner.event["execution"] = batch["execution"]
+            finish_event(path, "entry", winner.decision.symbol, close_ms, winner.event)
+    return [item.event for item in items] + [batch]
+
+
 def cycle(
-    settings, close_ms, *, scanner=False, demo=False, confirmed=False, emit=print
+    settings,
+    close_ms,
+    *,
+    scanner=False,
+    demo=False,
+    confirmed=False,
+    emit=print,
+    preview_ranking=False,
 ):
     path = settings.storage.database_path
+    if preview_ranking and (demo or confirmed or not scanner):
+        raise ValueError("Ranking preview requires read-only scanning")
+    if preview_ranking and active(path):
+        return [{"status": "BLOCKED", "reasons": ["ACTIVE_INTENT"]}]
     if demo:
+        if not (settings.execution.demo_enabled and confirmed):
+            raise ValueError(
+                "Set demo_enabled and pass --confirm-demo for Demo execution"
+            )
         current = active(path)
         if current:
             scoped = for_symbol(settings, current["symbol"])
             return [resume(scoped, DemoBroker(scoped, confirmed=confirmed), emit)]
     validate_llm_settings(settings)
-    symbols = (
-        [c["symbol"] for c in scan(settings, BybitReader(settings).client)]
-        if scanner
-        else [settings.exchange.symbol]
-    )
+    markets = BybitReader(settings).client if scanner else None
+    rows = scan(settings, markets) if scanner else []
+    if scanner and (demo or preview_ranking):
+        return ranked_cycle(
+            settings,
+            close_ms,
+            rows,
+            markets,
+            preview=preview_ranking,
+            confirmed=confirmed,
+            emit=emit,
+        )
+    symbols = [c["symbol"] for c in rows] if scanner else [settings.exchange.symbol]
     results = []
     for symbol in symbols:
         scoped = for_symbol(settings, symbol)
-        if not claim(path, "entry", symbol, close_ms):
-            results.append({"symbol": symbol, "status": "DUPLICATE"})
-            continue
-        event = {"symbol": symbol, "close_ms": close_ms, "status": "FAILED"}
-        try:
+        with entry_event(scoped, close_ms, "demo" if demo else "analysis") as event:
+            results.append(event)
+            if event["status"] == "DUPLICATE":
+                continue
+            reader = None
             if demo:
-                venue = DemoBroker(scoped, confirmed=confirmed)
-                check = preflight(scoped, venue, record=True)
+                reader = DemoReader(scoped, markets_from=markets)
+                event["stage"] = "preflight"
+                check = preflight(scoped, reader, record=True)
                 if not check["ready"]:
                     event.update(status="BLOCKED", reasons=check["reasons"])
                     continue
-            reader = BybitReader(scoped)
-            reader.market()
-            snap = collect_snapshot(reader, path)
-            if snap.frames["15m"].candles[-1].timestamp_ms + PERIOD != close_ms:
-                event.update(status="MISSED")
-                continue
-            sid = save_snapshot(path, snap)
-            out = asyncio.run(analyze_snapshot(scoped, sid))
-            d = Decision.model_validate(out["decision"])
-            event.update(status="SUCCEEDED", decision_id=d.decision_id, action=d.action)
-            if demo and d.action != "WAIT":
-                intent = submit_entry(scoped, venue, d)
-                emit(summary(intent))
-                event["execution"] = monitor(scoped, venue, intent, emit)
+            decision = asyncio.run(
+                analyze_candle(scoped, event, reader=reader, markets_from=markets)
+            )
+            if demo and decision and decision.action != "WAIT":
+                execute(scoped, decision, reader.client, event, confirmed, emit)
                 break
-        except Exception as exc:  # noqa: BLE001 - isolate per-symbol errors without logging raw responses
-            event.update(status="FAILED", error_type=type(exc).__name__)
-            if demo and active(path):
-                event.update(status="RECOVERY_REQUIRED")
-                break
-        finally:
-            finish_event(path, "entry", symbol, close_ms, event)
-            results.append(event)
+        if (
+            event["status"] == "RECOVERY_REQUIRED"
+            or event.get("error_type") == "RateLimitExceeded"
+        ):
+            break
     return results
 
 
@@ -89,12 +277,16 @@ def schedule(
     confirmed=False,
     continuous=False,
     paper=False,
+    preview_ranking=False,
     emit=print,
 ):
     if demo and not (settings.execution.demo_enabled and confirmed):
         raise ValueError("Set demo_enabled and pass --confirm-demo for Demo execution")
     path = settings.storage.database_path
-    recover(path)
+    if preview_ranking and (demo or confirmed or not scanner):
+        raise ValueError("Ranking preview requires read-only scanning")
+    if not preview_ranking:
+        recover(path)
     client = BybitReader(settings).client
     buffer = settings.schedule.close_buffer_seconds * 1000
     failures = 0
@@ -113,11 +305,17 @@ def schedule(
                     close_ms,
                     scanner=scanner,
                     demo=demo,
+                    preview_ranking=preview_ranking,
                     confirmed=confirmed,
                     emit=emit,
                 )
             emit({"events": events})
-            if paper:
+            if any(e.get("retry_blocked") for e in events):
+                raise ValueError("Bybit read blocked. Check access before restarting")
+            rate_limited = any(
+                e.get("error_type") == "RateLimitExceeded" for e in events
+            )
+            if paper and not rate_limited:
                 batch = replay(settings, None if scanner else settings.exchange.symbol)
                 emit(
                     {
@@ -137,8 +335,24 @@ def schedule(
             if not continuous:
                 return events
             failures = 0
+            if rate_limited:
+                time.sleep(
+                    max(PERIOD / 1000, *(e.get("retry_after", 0) for e in events))
+                )
+                continue
             now = client.fetch_time()
             time.sleep(((now // PERIOD + 1) * PERIOD + buffer - now) / 1000)
+        except BybitReadLimit as exc:
+            # Clock, scanner and paper refresh are outside the per-symbol claim.
+            if demo and active(path):
+                emit(exc.details())
+                raise ValueError(
+                    "RECOVERY_REQUIRED: verify the active Demo intent"
+                ) from None
+            if not continuous or exc.blocked:
+                raise
+            emit({"status": "DEFERRED", **exc.details()})
+            time.sleep(max(PERIOD / 1000, exc.retry_after))
         except ValueError:
             raise
         except Exception as exc:  # noqa: BLE001 - bounded retry at the process boundary
