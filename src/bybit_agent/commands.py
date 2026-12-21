@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import sys
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -33,6 +34,8 @@ def parse_args():
         ("report", "Show portfolio, signal and version metrics"),
         ("recover", "Mark interrupted analysis runs"),
         ("scan", "Rank liquid USDT perpetual candidates without LLM"),
+        ("watch", "Scan and stream multiple USDT perpetual pairs without orders"),
+        ("history", "Inspect recent scheduler events and rejection reasons offline"),
         ("schedule", "Analyze the last closed 15m bar per symbol"),
         ("preflight", "Check Demo account and trading limits without submitting"),
         ("run-demo", "Analyze and manage a Demo position until flat"),
@@ -40,8 +43,32 @@ def parse_args():
     ):
         parser = actions.add_parser(name, help=help_text)
         parser.add_argument("--config", type=Path)
-        if name not in ("recover", "scan", "reconcile"):
+        if name not in ("recover", "scan", "watch", "reconcile"):
             parser.add_argument("--symbol")
+        if name in ("scan", "watch", "schedule", "run-demo"):
+            parser.add_argument(
+                "--top", type=int, choices=range(1, 11), help="Number of candidates"
+            )
+        if name == "watch":
+            parser.add_argument(
+                "--json",
+                action="store_true",
+                help="Print price updates as JSON instead of a terminal table",
+            )
+            parser.add_argument(
+                "--analyze",
+                action="store_true",
+                help="Run Agno on confirmed 15m closes",
+            )
+            parser.add_argument(
+                "--seconds",
+                type=int,
+                help="Stop after N seconds (default: until Ctrl+C)",
+            )
+        if name == "history":
+            parser.add_argument(
+                "--limit", type=int, default=10, help="Show the latest 1 to 100 events"
+            )
         if name in ("diagnose", "snapshot", "analyze-once"):
             parser.add_argument(
                 "--account", action="store_true", help="Read private Demo account"
@@ -71,6 +98,12 @@ def parse_args():
                 action="store_true",
                 help="Refresh the paper portfolio each cycle",
             )
+        if name == "run-demo":
+            parser.add_argument(
+                "--dry-run",
+                action="store_true",
+                help="Preview --scan ranking with Demo account reads only",
+            )
         if name in ("run-demo", "reconcile"):
             parser.add_argument(
                 "--confirm-demo",
@@ -90,11 +123,36 @@ def parse_args():
         root.error("--snapshot-id cannot be combined with --account or --symbol")
     if getattr(args, "scan", False) and args.symbol:
         root.error("Choose --scan or --symbol")
+    if args.command in ("run-demo", "schedule") and args.top and not args.scan:
+        root.error("--top requires --scan")
+    if getattr(args, "dry_run", False) and (not args.scan or args.confirm_demo):
+        root.error(
+            "--dry-run requires --scan and cannot be combined with --confirm-demo"
+        )
+    if args.command == "watch" and args.seconds is not None and args.seconds <= 0:
+        root.error("--seconds must be positive")
+    if args.command == "history" and not 1 <= args.limit <= 100:
+        root.error("--limit must be between 1 and 100")
     return args
 
 
 def emit(result):
     print(json.dumps(result, indent=2, default=str, allow_nan=False), flush=True)
+
+
+def emit_watch(result):
+    if result.get("status") != "WATCHING":
+        emit(result)
+        return
+    lines = [f"{'PAIR':<23} {'LAST':>16} {'15M':>10}   {'UTC':<8}  STATUS"]
+    for pair in result["pairs"]:
+        price = str(pair.get("last", "-"))
+        change = f"{pair['change_15m_pct']:+.2f}%" if "last" in pair else "-"
+        clock = pair["updated_at"][11:19] if "updated_at" in pair else "-"
+        lines.append(
+            f"{pair['symbol']:<23} {price:>16} {change:>10}   {clock:<8}  {pair['status']}"
+        )
+    print("\n".join(lines), flush=True)
 
 
 def preview(settings, args):
@@ -148,6 +206,21 @@ def dispatch(settings, args):
     cmd = args.command
     if cmd == "size":
         return preview(settings, args)
+    if cmd == "history":
+        from bybit_agent.storage.operations import history
+
+        return history(path, args.symbol, args.limit)
+    if getattr(args, "top", None):
+        settings.schedule.candidates = args.top
+    if cmd == "watch":
+        import asyncio
+
+        from bybit_agent.watch import watch
+
+        output = emit if args.json or not sys.stdout.isatty() else emit_watch
+        return asyncio.run(
+            watch(settings, analyze=args.analyze, seconds=args.seconds, emit=output)
+        )
     if cmd == "scan":
         from bybit_agent.market.universe import scan
 
@@ -196,16 +269,20 @@ def dispatch(settings, args):
     if cmd in ("schedule", "run-demo"):
         from bybit_agent.scheduler import schedule
 
+        preview_ranking = getattr(args, "dry_run", False)
         events = schedule(
             settings,
             scanner=args.scan,
-            demo=cmd == "run-demo",
+            demo=cmd == "run-demo" and not preview_ranking,
+            preview_ranking=preview_ranking,
             continuous=args.continuous,
             confirmed=getattr(args, "confirm_demo", False),
             paper=getattr(args, "paper", False),
             emit=emit,
         )
-        if any(e.get("status") in ("FAILED", "BLOCKED") for e in events):
+        # A rejected alternative must not turn a successful selection into a CLI error.
+        outcome = [e for e in events if e.get("symbol") == "*"] or events
+        if any(e.get("status") in ("FAILED", "BLOCKED") for e in outcome):
             raise SystemExit(1)
         return None
     raise ValueError("Unsupported command")

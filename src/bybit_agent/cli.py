@@ -6,11 +6,13 @@ from pydantic import ValidationError
 
 from bybit_agent.commands import dispatch, emit, parse_args
 from bybit_agent.config import load_settings
-from bybit_agent.exchange.bybit_ccxt import BybitReader
+from bybit_agent.diagnostics import error_details
+from bybit_agent.exchange.bybit_ccxt import BybitReader, BybitReadLimit
 
 
 def main():
     args = parse_args()
+    settings = None
     try:
         settings = load_settings(
             args.config,
@@ -87,16 +89,24 @@ def main():
         elif args.account:
             result["private_account"] = reader.account()
         print(json.dumps(result, indent=2, default=str))
-    except ValidationError as exc:
-        # Do not echo input values: malformed settings may contain credentials.
-        print(
-            json.dumps(
-                {
-                    "error": "Invalid configuration",
-                    "fields": [".".join(map(str, e["loc"])) for e in exc.errors()],
-                }
+    except KeyboardInterrupt:
+        result = {"status": "STOPPED", "reason": "CTRL_C", "command": args.command}
+        if (args.command == "run-demo" and not args.dry_run) or (
+            args.command == "reconcile" and args.confirm_demo
+        ):
+            result["hint"] = (
+                "Pemantauan berhenti. Ctrl+C tidak menutup posisi atau membatalkan "
+                "order. Periksa dengan uv run bybit-agent reconcile."
             )
-        )
+        emit(result)
+        if args.command != "watch" and not getattr(args, "continuous", False):
+            raise SystemExit(130) from None
+    except ValidationError as exc:
+        message = "Invalid configuration" if settings is None else "Invalid data"
+        emit({"error": message, **error_details(exc)})
+        raise SystemExit(1) from None
+    except BybitReadLimit as exc:
+        emit({"error": "RateLimitExceeded", **exc.details()})
         raise SystemExit(1) from None
     except ccxt.BaseError as exc:
         # Exchange errors can contain request details; output only the type.
