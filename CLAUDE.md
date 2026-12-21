@@ -5,8 +5,8 @@ perpetual). Snapshot 15m/1h/4h dari 500 candle closed dibekukan ke SQLite, lalu
 satu kali analisis Agno memaksa tool calling (5 tools read-only ber-evidence ID),
 memvalidasi `EntryDecision` (LONG/SHORT/WAIT), memberi maksimal satu kesempatan
 koreksi, dan hanya mempublikasikan keputusan yang valid. Eksekusi Demo Cross
-terpisah dari agent. Baca `docs/operasi-demo.md` untuk alur operasional. Project belum
-memiliki Git repo.
+terpisah dari agent. Baca `docs/operasi-demo.md` untuk alur operasional. Project
+adalah Git repo; perubahan watch/ranking sebagian masih di working tree (belum di-commit).
 
 ## Perintah verifikasi
 
@@ -15,6 +15,7 @@ uv sync --locked
 uv run ruff check src tests
 uv run pytest -q
 uv run pytest tests/unit/test_foundation.py -q   # satu test
+uv run pytest tests/integration/test_watch.py -q
 uv run bybit-agent diagnose --config configs/demo.example.toml  # smoke manual, butuh jaringan
 ```
 
@@ -33,6 +34,13 @@ uv run bybit-agent diagnose --config configs/demo.example.toml  # smoke manual, 
 | Field keputusan | `src/bybit_agent/agent/schemas.py` |
 | Timeout/koreksi/audit | `src/bybit_agent/agent/analysis.py` |
 | Storage/migrasi | `src/bybit_agent/storage/database.py` |
+| Streaming/WS publik | `src/bybit_agent/exchange/public_stream.py` + `watch.py` |
+| Ranking antar-kandidat | `opportunities.py` + `agent/ranking.py` + `scheduler.ranked_cycle` |
+| Klaim event/journal/siklus | `src/bybit_agent/scheduler.py` + `storage/operations.py` |
+| Sanitasi error | `src/bybit_agent/diagnostics.py` |
+| Riwayat siklus | `storage/operations.history` |
+| Review posisi | `agent/review.py` + `execution/monitor.py` |
+| Intent/state machine | `storage/intents.py` + `execution/engine.py` |
 
 ## Invariant dan gotcha
 
@@ -54,6 +62,17 @@ uv run bybit-agent diagnose --config configs/demo.example.toml  # smoke manual, 
   ikuti pola sanitasi yang sudah ada di `cli.py`/`analysis.py`.
 - `quiet_provider_logs()` mematikan logger Agno; jangan hapus.
 - Secret di `.env`; `.env` di-gitignore — jangan dibaca/di-commit.
+- `watch` menjatuhkan api_key/secret (`api_key=None`) dan hanya memakai WS publik
+  `wss://stream.bybit.com/v5/public/linear`; jangan menambah kredensial ke jalur ini.
+- Ranker tidak punya akses exchange/broker dan hanya membandingkan proposal yang
+  lolos `check_entry`; 1 kandidat lolos → tanpa LLM (`ONLY_ELIGIBLE_CANDIDATE`).
+- `DemoTransport` hanya mengizinkan POST `v5/order/create|cancel` +
+  `v5/position/set-leverage` dengan orderLinkId `bae|bac` + 32 hex dan host
+  `api-demo.bybit.com`.
+- Klaim `(kind, symbol, close_ms)` at-most-once dibagikan antar `watch --analyze`,
+  `schedule`, dan `run-demo` (event duplikat ditandai DUPLICATE).
+- `history` wajib `user_version=4` dan membuka SQLite read-only.
+- Jangan pernah me-retry order ambigu: status UNKNOWN → `reconcile`, bukan submit ulang.
 
 ## Aturan kerja
 
@@ -80,4 +99,7 @@ smoke test nyata — mock tidak membuktikan kompatibilitas upstream.
 - `docs/current-flows.md` — acuan perilaku aktual.
 - `docs/architecture.md` — rancangan target (jangan dikira implementasi).
 - `docs/code-navigation.md` — rantai pemanggilan dan panduan modifikasi.
+- `docs/entry-demo.md` — contoh membuka dan memantau posisi ZEC di Demo.
+- `src/bybit_agent/agent/CLAUDE.md` dan `src/bybit_agent/execution/CLAUDE.md` —
+  invariant per modul untuk agent dan jalur tulis Demo.
 - `NEXT_STEPS.md` — temuan dan tindak lanjut yang menunggu keputusan pemilik project.
