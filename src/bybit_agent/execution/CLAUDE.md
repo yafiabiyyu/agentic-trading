@@ -35,4 +35,5 @@ PREPARING → SUBMITTING → ACKNOWLEDGED → PARTIALLY_FILLED/PROTECTED → CLO
 
 - Review HOLD/CLOSE tiap penutupan 15m saat posisi PROTECTED (via `agent/review.py`).
 - Close paksa (reduce-only) saat proteksi hilang atau MAX_HOLDING terlampaui.
-- 3x `RECOVERY_REQUIRED` → berhenti, minta intervensi manual.
+- `RECOVERY_REQUIRED` memicu alert dan polling dengan jeda terbatas. Pertahankan lock hingga state terverifikasi.
+- Sebelum entry berikutnya, ledger CLOSED wajib cocok dengan transaction log. Lihat `docs/pengamanan-demo.md`.

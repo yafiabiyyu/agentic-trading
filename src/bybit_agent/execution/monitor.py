@@ -5,8 +5,10 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 
 from bybit_agent.agent.review import review_position
-from bybit_agent.exchange.demo import DemoReader
+from bybit_agent.exchange.demo import WalletReader
+from bybit_agent.exchange.private_stream import notifications
 from bybit_agent.execution.engine import reconcile
+from bybit_agent.storage.control import alert, beat
 from bybit_agent.storage.database import database
 from bybit_agent.storage.intents import active
 from bybit_agent.storage.operations import claim, daily_limit, finish_event
@@ -25,6 +27,7 @@ def summary(item):
             "reason",
             "close_reason",
             "ledger",
+            "actual",
             "reasons",
         )
         if k in item
@@ -39,15 +42,21 @@ def summary(item):
                 "reference_leverage",
                 "max_leverage",
                 "exchange_leverage",
+                "effective_leverage",
+                "estimated_margin",
+                "stress_loss",
+                "funding_reserve",
+                "initial_risk",
+                "budget",
             )
+            if k in item["risk"]
         }
     return public
 
 
-def sample_equity(settings, markets, ident):
+def sample_equity(settings, reader, ident):
     """Use a separate HTTP client so wallet latency never delays protective checks."""
     path = settings.storage.database_path
-    reader = DemoReader(settings, markets_from=markets)
     equity, observed = reader.equity_sample()
     if (
         not -1
@@ -60,6 +69,7 @@ def sample_equity(settings, markets, ident):
             "INSERT OR IGNORE INTO position_samples(intent_id,at,equity) VALUES(?,?,?)",
             (ident, observed.isoformat(), str(equity)),
         )
+    beat(path, "wallet", intent=ident)
     return daily_limit(path, observed, equity, settings.risk.daily_loss_equity_fraction)
 
 
@@ -74,9 +84,15 @@ def monitor(settings, venue, item, emit):
     last = None
     sampling = None
     next_sample = 0
-    with ThreadPoolExecutor(max_workers=2) as pool:
+    wallet = None
+    force = None
+    with (
+        ThreadPoolExecutor(max_workers=2) as pool,
+        notifications(settings, venue, sleep=time.sleep) as wait,
+    ):
         while True:
             reason = None
+            expiry = None
             if pending and pending.done():
                 try:
                     result = pending.result()
@@ -102,14 +118,49 @@ def monitor(settings, venue, item, emit):
                     < datetime.fromisoformat(result["valid_until"])
                 ):
                     reason = "AGENT_CLOSE"
+                    expiry = datetime.fromisoformat(result["valid_until"])
                 pending = None
-            item = reconcile(settings, venue, close_reason=reason, expected_id=ident)
+            if sampling and sampling.done():
+                try:
+                    if sampling.result():
+                        force = "DAILY_LOSS_LIMIT"
+                        emit(alert(path, force, ident))
+                    elif getattr(wallet, "margin_breach", False):
+                        force = "CROSS_MARGIN_USAGE"
+                        emit(alert(path, force, ident))
+                except Exception as exc:  # noqa: BLE001 - independent sample
+                    emit(alert(path, "SAMPLE_FAILED", ident, type(exc).__name__))
+                sampling = None
+            before = datetime.now(UTC)
+            item = reconcile(
+                settings,
+                venue,
+                close_reason=force or reason,
+                expected_id=ident,
+                valid_until=None if force else expiry,
+            )
             state = item["state"]
+            elapsed = (datetime.now(UTC) - before).total_seconds()
+            beat(
+                path,
+                "supervisor",
+                intent=ident,
+                state=state,
+                latency_seconds=round(elapsed, 3),
+            )
             if state != last:
                 emit(summary(item))
+                if state == "CLOSING" and item.get("close_reason") in {
+                    "MISSING_PROTECTION",
+                    "POST_FILL_RISK",
+                    "EMERGENCY",
+                }:
+                    emit(alert(path, item["close_reason"], ident))
                 last = state
             failures = failures + 1 if state == "RECOVERY_REQUIRED" else 0
-            if state in TERMINAL or failures >= 3:
+            if failures in (1, 3) or (failures and failures % 30 == 0):
+                emit(alert(path, "RECOVERY_REQUIRED", ident, item.get("reason")))
+            if state in TERMINAL:
                 if pending:
                     finish_event(
                         path,
@@ -118,29 +169,28 @@ def monitor(settings, venue, item, emit):
                         review_ms,
                         {"status": "SUPERSEDED"},
                     )
+                if state == "CLOSED" and hasattr(venue, "transactions"):
+                    from bybit_agent.execution.audit import check_ledger
+
+                    try:
+                        audit = check_ledger(path, venue, item)
+                        emit(audit)
+                    except Exception:  # noqa: BLE001 - pause on unverifiable ledger
+                        audit = {"status": "UNAVAILABLE"}
+                    if audit["status"] != "MATCHED":
+                        emit(alert(path, "LEDGER_UNVERIFIED", ident, audit["status"]))
                 return summary(item)
-            if sampling and sampling.done():
-                try:
-                    if sampling.result():
-                        emit({"intent": ident, "status": "DAILY_LOSS_LIMIT"})
-                except Exception as exc:  # noqa: BLE001 - keep protection polling active
-                    emit(
-                        {
-                            "intent": ident,
-                            "status": "SAMPLE_FAILED",
-                            "error_type": type(exc).__name__,
-                        }
-                    )
-                sampling = None
             if (
-                state == "PROTECTED"
+                state in {"PROTECTED", "PARTIALLY_FILLED", "RECOVERY_REQUIRED"}
                 and not sampling
+                and not force
                 and hasattr(venue, "equity_sample")
                 and time.monotonic() >= next_sample
             ):
                 next_sample = time.monotonic() + 30
-                sampling = pool.submit(sample_equity, settings, venue.client, ident)
-            if state == "PROTECTED" and not pending:
+                wallet = wallet or WalletReader(settings)
+                sampling = pool.submit(sample_equity, settings, wallet, ident)
+            if state == "PROTECTED" and not pending and not force:
                 now = time.time()
                 close_ms = int(now // 900) * 900000
                 if (
@@ -150,13 +200,18 @@ def monitor(settings, venue, item, emit):
                     and claim(path, "review", item["symbol"], close_ms)
                 ):
                     review_ms = close_ms
-                    pending = pool.submit(review_position, settings, item.copy())
+                    pending = pool.submit(
+                        review_position, settings, {**item, "review_close_ms": close_ms}
+                    )
             delay = (
                 settings.execution.position_poll_seconds
                 if state == "PROTECTED"
                 else settings.execution.pending_poll_seconds
             )
-            time.sleep(delay * 2**failures)
+            if failures:
+                time.sleep(min(10, delay * 2 ** min(failures, 3)))
+            else:
+                wait(max(0.2, delay - elapsed))
 
 
 def resume(settings, venue, emit):

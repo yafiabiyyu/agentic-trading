@@ -5,16 +5,18 @@ from decimal import Decimal
 from uuid import uuid4
 
 from bybit_agent.domain.trading import Decision
+from bybit_agent.execution.fills import Mismatch, attempts, collect, sum_qty
 from bybit_agent.risk.engine import assess, readiness
+from bybit_agent.risk.postfill import exposure
+from bybit_agent.storage.control import entry_blocked, mode
 from bybit_agent.storage.database import database
 from bybit_agent.storage.intents import (
     Conflict,
     active,
-    merge_fills,
     reserve,
     transition,
 )
-from bybit_agent.storage.operations import daily_limit, encode
+from bybit_agent.storage.operations import daily_remaining, encode
 
 FINAL = {"Filled", "Cancelled", "PartiallyFilledCanceled", "Rejected", "Deactivated"}
 
@@ -23,18 +25,26 @@ def utcnow():
     return datetime.now(UTC)
 
 
+def apply_daily_budget(settings, account, now, record):
+    age = (now - account.observed_at).total_seconds()
+    account.daily_remaining = daily_remaining(
+        settings.storage.database_path,
+        now,
+        account.equity,
+        settings.risk.daily_loss_equity_fraction,
+        record=record and -1 <= age <= settings.analysis.max_quote_age_seconds,
+    )
+    account.daily_blocked = account.daily_remaining <= 0
+
+
 def preflight(settings, venue, *, record=False):
     account, quote = venue.account_quote()
     now = utcnow()
     path = settings.storage.database_path
-    account.daily_blocked = daily_limit(
-        path,
-        now,
-        account.equity,
-        settings.risk.daily_loss_equity_fraction,
-        record=record,
-    )
+    apply_daily_budget(settings, account, now, record)
     reasons = readiness(settings, account, quote, now)
+    if block := entry_blocked(path):
+        reasons.append(block)
     if active(path):
         reasons.append("ACTIVE_INTENT")
     return {
@@ -54,14 +64,11 @@ def check_entry(settings, venue, decision, *, record_daily=True):
     path = settings.storage.database_path
     account, quote = venue.account_quote()
     now = utcnow()
-    account.daily_blocked = daily_limit(
-        path,
-        now,
-        account.equity,
-        settings.risk.daily_loss_equity_fraction,
-        record=record_daily,
-    )
+    apply_daily_budget(settings, account, now, record_daily)
     verdict = assess(settings, decision, venue.rules, account, quote, now)
+    if block := entry_blocked(path):
+        verdict.allowed = False
+        verdict.reasons.append(block)
     check = {
         "verdict": verdict.model_dump(mode="json"),
         "account": account.model_dump(mode="json"),
@@ -95,10 +102,14 @@ def submit_entry(settings, venue, decision: Decision):
         "risk": verdict.model_dump(mode="json"),
         "previous_leverage": str(account.leverage),
         "contract_size": str(venue.rules.contract_size),
+        "market": venue.rules.model_dump(mode="json"),
         "original": decision.model_dump(mode="json"),
     }
     reserve(path, item)
-    if not assess(settings, decision, venue.rules, account, quote, utcnow()).allowed:
+    if (
+        entry_blocked(path)
+        or not assess(settings, decision, venue.rules, account, quote, utcnow()).allowed
+    ):
         return transition(path, item, "EXPIRED")
     if account.leverage != verdict.exchange_leverage:
         try:
@@ -121,8 +132,25 @@ def submit_entry(settings, venue, decision: Decision):
         ).isoformat(),
         risk=verdict.model_dump(mode="json"),
         quote=quote.model_dump(mode="json"),
+        costs={
+            "fee": str(settings.risk.fee_bps),
+            "min_rr": str(settings.risk.min_reward_risk),
+            "slip": str(settings.risk.slippage_bps),
+            "deviation": str(settings.analysis.max_entry_deviation_fraction),
+            "gap": str(settings.risk.gap_stress_bps),
+            "cap": str(settings.risk.max_notional_equity_fraction),
+            "stress_budget": str(
+                min(
+                    account.daily_remaining,
+                    account.equity * settings.risk.stress_equity_fraction,
+                )
+            ),
+        },
     )
-    if not assess(settings, decision, venue.rules, account, quote, utcnow()).allowed:
+    if (
+        entry_blocked(path)
+        or not assess(settings, decision, venue.rules, account, quote, utcnow()).allowed
+    ):
         return transition(path, item, "EXPIRED")
     try:
         order_id = venue.submit(
@@ -161,7 +189,13 @@ def ledger(item, entries, exits, funding):
     entry = value(entries) / (qty * size)
     exit_price = value(exits) / (qty * size)
     reference = item.get("quote", {}).get("ask" if side == 1 else "bid")
-    reason = item.get("close_reason") or exits[-1].get("stopOrderType")
+    trigger_type = exits[-1].get("stopOrderType")
+    reason = (
+        trigger_type
+        if trigger_type
+        in ("StopLoss", "TakeProfit", "PartialStopLoss", "PartialTakeProfit")
+        else item.get("close_reason")
+    )
     trigger = {"StopLoss": "stop", "TakeProfit": "target"}.get(reason)
     start_ms = min(int(f["execTime"]) for f in entries)
     end_ms = max(int(f["execTime"]) for f in exits)
@@ -203,29 +237,45 @@ def ledger(item, entries, exits, funding):
 
 
 def close_position(path, venue, item, quantity, reason):
-    if item.get("close_requested"):
-        return item
+    previous = attempts(item)
+    link = "bac" + (uuid4().hex if previous else item["id"])
+    stamp = utcnow().isoformat()
+    new = {"link": link, "at": stamp, "quantity": str(quantity)}
     transition(
         path,
         item,
         "CLOSING",
         close_requested=True,
         close_reason=reason,
-        close_started_at=utcnow().isoformat(),
+        close_started_at=stamp,
+        close_attempts=previous + [new],
+        close_order_id=None,
+        reason=None,
     )
     try:
         order_id = venue.submit(
-            "bac" + item["id"],
-            "Sell" if item["side"] == "Buy" else "Buy",
-            quantity,
-            close=True,
+            link, "Sell" if item["side"] == "Buy" else "Buy", quantity, close=True
         )
-    except Exception:  # noqa: BLE001 - recover by client ID, never repeat a close
+    except Exception:  # noqa: BLE001 - ambiguous POST, never replay
         return transition(path, item, "UNKNOWN", reason="CLOSE_NOT_CONFIRMED")
-    return transition(path, item, "CLOSING", close_order_id=order_id)
+    if (
+        not order_id
+        or order_id == item.get("order_id")
+        or any(a.get("order_id") == order_id for a in previous)
+    ):
+        return recovery(path, item, "DUPLICATE_OR_MISSING_CLOSE_ID")
+    return transition(
+        path,
+        item,
+        "CLOSING",
+        close_order_id=order_id,
+        close_attempts=previous + [{**new, "order_id": order_id}],
+    )
 
 
-def reconcile(settings, venue, *, close_reason=None, expected_id=None):
+def reconcile(
+    settings, venue, *, close_reason=None, expected_id=None, valid_until=None
+):
     path = settings.storage.database_path
     item = active(path)
     if not item or (expected_id and item["id"] != expected_id):
@@ -237,82 +287,156 @@ def reconcile(settings, venue, *, close_reason=None, expected_id=None):
             return transition(path, item, "EXPIRED", reason="INTERRUPTED_BEFORE_SUBMIT")
         return item
     try:
-        return inspect_order(path, venue, item, close_reason)
+        return inspect_order(settings, venue, item, close_reason, valid_until)
     except Conflict:
         raise
-    except Exception:  # noqa: BLE001 - preserve the position lock on all adapter failures
-        return transition(
-            path, item, "RECOVERY_REQUIRED", reason="EXCHANGE_OR_DATA_UNAVAILABLE"
-        )
+    except Mismatch as exc:
+        return recovery(path, item, str(exc))
+    except Exception:  # noqa: BLE001 - hold lock and keep supervising
+        return recovery(path, item, "EXCHANGE_OR_DATA_UNAVAILABLE")
 
 
-def inspect_order(path, venue, item, close_reason):
+def recovery(path, item, reason):
+    if item["state"] == "RECOVERY_REQUIRED" and item.get("reason") == reason:
+        return item
+    return transition(path, item, "RECOVERY_REQUIRED", reason=reason)
+
+
+def safety_reason(path, item, protected, now):
+    control = mode(path)
+    if control == "EMERGENCY":
+        return "EMERGENCY"
+    if control == "CLOSE_ONLY":
+        return "CLOSE_ONLY"
+    if not protected and (
+        item.get("was_protected") or now >= datetime.fromisoformat(item["deadline"])
+    ):
+        return "MISSING_PROTECTION"
+    if now >= datetime.fromisoformat(item["holding"]):
+        return "MAX_HOLDING"
+    return None
+
+
+def residual(settings, venue, item, filled, exits, final):
+    path = settings.storage.database_path
+    previous = attempts(item)
+    last = previous[-1]
+    close = venue.order(last["link"])
+    if not close or (last.get("order_id") and close["orderId"] != last["order_id"]):
+        return recovery(path, item, "CLOSE_UNRESOLVED")
+    if close.get("orderLinkId", last["link"]) != last["link"] or any(
+        close["orderId"] == p.get("order_id") for p in previous[:-1]
+    ):
+        return recovery(path, item, "CLOSE_ORDER_MISMATCH")
+    if close["orderStatus"] not in FINAL:
+        if utcnow() - datetime.fromisoformat(last["at"]) > timedelta(seconds=30):
+            return recovery(path, item, "CLOSE_UNRESOLVED")
+        return item
+    executed = sum_qty(
+        f
+        for f in exits
+        if f.get("orderLinkId") == last["link"] and f["orderId"] == close["orderId"]
+    )
+    if (
+        not final
+        or close.get("reduceOnly") is not True
+        or close.get("side") != ("Sell" if item["side"] == "Buy" else "Buy")
+        or executed != Decimal(close["cumExecQty"])
+        or executed <= 0
+        or filled + executed != Decimal(last.get("quantity", 0))
+        or len(previous) >= settings.execution.max_close_attempts
+    ):
+        return recovery(path, item, "RESIDUAL_UNVERIFIED_OR_LIMIT")
+    return close_position(path, venue, item, filled, item["close_reason"])
+
+
+def inspect_order(settings, venue, item, close_reason, valid_until):
+    path = settings.storage.database_path
     entry_link = "bae" + item["id"]
-    close_link = "bac" + item["id"]
-    order = venue.order(entry_link)
-    start = int(datetime.fromisoformat(item["created"]).timestamp() * 1000) - 1000
-    fills = merge_fills(path, item, venue.fills(start))
     pos = venue.position()
-    now = utcnow()
-    overdue = now >= datetime.fromisoformat(item["deadline"])
     filled = Decimal(pos["size"])
     risk = item["risk"]
     maximum = Decimal(risk["quantity"])
-    related_id = item.get("order_id") or (order and order["orderId"])
-    if order and (order["orderId"] != related_id or order["side"] != item["side"]):
-        return transition(path, item, "RECOVERY_REQUIRED", reason="ORDER_MISMATCH")
-    entries = []
-    exits = []
-    funding = []
-    for f in sorted(fills, key=lambda x: int(x["execTime"])):
-        if f["execType"] == "Funding":
-            funding.append(f)
-        elif f["execType"] != "Trade":
-            return transition(
-                path, item, "RECOVERY_REQUIRED", reason="UNEXPECTED_EXECUTION"
-            )
-        elif f["orderLinkId"] == entry_link or (
-            related_id and f["orderId"] == related_id
-        ):
-            if f["side"] != item["side"] or Decimal(f["execQty"]) <= 0:
-                return transition(
-                    path, item, "RECOVERY_REQUIRED", reason="ENTRY_FILL_MISMATCH"
-                )
-            entries.append(f)
-        elif (
-            f["side"] != item["side"]
-            and (
-                f["orderLinkId"] == close_link
-                or f["stopOrderType"]
-                in ("StopLoss", "TakeProfit", "PartialStopLoss", "PartialTakeProfit")
-            )
-            and Decimal(f["closedSize"] or 0) == Decimal(f["execQty"])
-        ):
-            exits.append(f)
-        else:
-            return transition(
-                path, item, "RECOVERY_REQUIRED", reason="UNATTRIBUTED_FILL"
-            )
-    bought = sum((Decimal(f["execQty"]) for f in entries), Decimal(0))
-    sold = sum((Decimal(f["execQty"]) for f in exits), Decimal(0))
-    reported = Decimal(order["cumExecQty"] or 0) if order else Decimal(0)
-    if max(bought, reported, filled) > maximum or (
-        filled and pos["side"] != item["side"]
+    if filled < 0 or filled > maximum or (filled and pos["side"] != item["side"]):
+        raise Mismatch("FOREIGN_POSITION")
+    protected = Decimal(pos.get("stopLoss") or 0) == Decimal(risk["stop"]) and Decimal(
+        pos.get("takeProfit") or 0
+    ) == Decimal(risk["target"])
+    checked = utcnow()
+    previous_owned = bool(
+        filled
+        and item.get("was_protected")
+        and filled == Decimal(item["filled"])
+        and not item.get("close_requested")
+    )
+    if (
+        filled
+        and item.get("position_created")
+        and item["position_created"] != pos.get("createdTime")
     ):
-        return transition(path, item, "RECOVERY_REQUIRED", reason="FOREIGN_POSITION")
-    final = order and order["orderStatus"] in FINAL
-    if not final and overdue and order and not item.get("cancel_requested"):
+        raise Mismatch("POSITION_REPLACED")
+    if previous_owned and (
+        item.get("position_seq") is not None and item["position_seq"] != pos.get("seq")
+    ):
+        raise Mismatch("POSITION_REPLACED")
+    # Previously attributed size + same position. Do not wait for execution history in an emergency.
+    reason = safety_reason(path, item, protected, checked)
+    if close_reason in {"DAILY_LOSS_LIMIT", "CROSS_MARGIN_USAGE"}:
+        reason = reason or close_reason
+    if previous_owned and reason:
+        return close_position(path, venue, item, filled, reason)
+    order = venue.order(entry_link)
+    related_id = item.get("order_id") or (order and order["orderId"])
+    if order and (
+        order["orderId"] != related_id
+        or order["side"] != item["side"]
+        or order.get("orderLinkId", entry_link) != entry_link
+    ):
+        raise Mismatch("ORDER_MISMATCH")
+    final = bool(order and order["orderStatus"] in FINAL)
+    reported = Decimal(order["cumExecQty"] or 0) if order else Decimal(0)
+    if not 0 <= reported <= maximum:
+        raise Mismatch("ORDER_QUANTITY_MISMATCH")
+    overdue = utcnow() >= datetime.fromisoformat(item["deadline"])
+    if (
+        not final
+        and order
+        and (overdue or mode(path) == "EMERGENCY")
+        and not item.get("cancel_requested")
+    ):
         transition(path, item, "CANCEL_PENDING", cancel_requested=True)
         venue.cancel(entry_link)
         return item
+    if (
+        filled
+        and protected
+        and hasattr(venue, "protection")
+        and not item.get("close_requested")
+    ):
+        protected = venue.protection(entry_link, pos)
+    # No emergency close of an unaffiliated or ambiguous position.
+    reason = safety_reason(path, item, protected, utcnow())
+    if (
+        filled
+        and reason
+        and not item.get("close_requested")
+        and (previous_owned or (final and reported == filled))
+    ):
+        return close_position(path, venue, item, filled, reason)
+    start = int(datetime.fromisoformat(item["created"]).timestamp() * 1000) - 1000
+    # Preserve the first page of history locally, then overlap on long holds.
+    if item.get("was_protected") and item.get("last_execution_ms"):
+        start = max(start, int(utcnow().timestamp() * 1000) - 6 * 86_400_000)
+    entries, exits, funding = collect(path, venue, item, related_id, start)
+    bought, sold = sum_qty(entries), sum_qty(exits)
+    now = utcnow()
+    overdue = now >= datetime.fromisoformat(item["deadline"])
     if not filled:
         if final and reported == bought == sold and bought:
-            first = min(int(f["execTime"]) for f in entries)
             last = max(int(f["execTime"]) for f in exits)
-            funding = [f for f in funding if first <= int(f["execTime"]) <= last]
-            return transition(
-                path, item, "CLOSED", ledger=ledger(item, entries, exits, funding)
-            )
+            funding = [f for f in funding if int(f["execTime"]) <= last]
+            result = ledger(item, entries, exits, funding)
+            return transition(path, item, "CLOSED", ledger=result, reason=None)
         if (
             final
             and reported == bought == sold == 0
@@ -323,58 +447,55 @@ def inspect_order(path, venue, item, close_reason):
                 item,
                 "REJECTED" if order["orderStatus"] == "Rejected" else "CANCELLED",
             )
-        return transition(
-            path,
-            item,
-            "RECOVERY_REQUIRED" if overdue else "UNKNOWN",
-            reason="WAITING_FOR_FILL_SYNC",
-        )
-    if filled != max(bought, reported) - sold:
-        return transition(
-            path,
-            item,
-            "RECOVERY_REQUIRED" if overdue else "UNKNOWN",
-            reason="POSITION_MISMATCH",
-        )
+        if overdue:
+            return recovery(path, item, "WAITING_FOR_FILL_SYNC")
+        return transition(path, item, "UNKNOWN", reason="WAITING_FOR_FILL_SYNC")
+    if filled != bought - sold or (order and reported != bought):
+        if overdue:
+            return recovery(path, item, "POSITION_MISMATCH")
+        return transition(path, item, "UNKNOWN", reason="POSITION_MISMATCH")
     if item.get("close_requested"):
-        close = venue.order(close_link)
-        if (
-            (close and close["orderStatus"] in FINAL)
-            or not close
-            or now - datetime.fromisoformat(item["close_started_at"])
-            > timedelta(seconds=30)
-        ):
-            return transition(
-                path, item, "RECOVERY_REQUIRED", reason="CLOSE_UNRESOLVED"
-            )
-        return item
-    protected = Decimal(pos.get("stopLoss") or 0) == Decimal(risk["stop"]) and Decimal(
-        pos.get("takeProfit") or 0
-    ) == Decimal(risk["target"])
-    if not protected and (overdue or item.get("was_protected")):
-        close_reason = "MISSING_PROTECTION"
-    if now >= datetime.fromisoformat(item["holding"]):
-        close_reason = "MAX_HOLDING"
-    if close_reason:
-        return close_position(path, venue, item, filled, close_reason)
+        return residual(settings, venue, item, filled, exits, final)
+    actual = exposure(settings, venue.rules, item, entries, filled)
+    reason = safety_reason(path, item, protected, now)
+    if actual["breach"]:
+        reason = reason or "POST_FILL_RISK"
+    if close_reason and (not valid_until or now < valid_until):
+        reason = reason or close_reason
+    if reason:
+        if actual != item.get("actual"):
+            transition(path, item, item["state"], actual=actual)
+        return close_position(path, venue, item, filled, reason)
     if not final:
-        if overdue and (item.get("cancel_requested") or not order):
-            return transition(
-                path, item, "RECOVERY_REQUIRED", reason="CANCEL_UNRESOLVED"
-            )
-        return transition(path, item, "PARTIALLY_FILLED")
+        if overdue:
+            return recovery(path, item, "CANCEL_UNRESOLVED")
+        return transition(path, item, "PARTIALLY_FILLED", actual=actual)
     if not protected:
-        return transition(path, item, "PROTECTION_PENDING")
+        return transition(path, item, "PROTECTION_PENDING", actual=actual)
     if pos.get("markPrice"):
         mark = Decimal(pos["markPrice"])
         if mark.is_finite() and mark > 0:
             with database(path) as con:
                 con.execute(
                     "INSERT OR IGNORE INTO position_samples(intent_id,at,mark) VALUES(?,?,?)",
-                    (item["id"], now.isoformat(), str(mark)),
+                    (item["id"], checked.isoformat(), str(mark)),
                 )
-    if item["state"] == "PROTECTED" and Decimal(item["filled"]) == filled:
+    if (
+        item["state"] == "PROTECTED"
+        and item.get("actual") == actual
+        and Decimal(item["filled"]) == filled
+    ):
         return item
     return transition(
-        path, item, "PROTECTED", was_protected=True, filled=str(filled), reason=None
+        path,
+        item,
+        "PROTECTED",
+        was_protected=True,
+        filled=str(filled),
+        actual=actual,
+        position_created=pos.get("createdTime"),
+        position_seq=pos.get("seq"),
+        last_execution_ms=max(int(f["execTime"]) for f in entries),
+        order_id=related_id,
+        reason=None,
     )
