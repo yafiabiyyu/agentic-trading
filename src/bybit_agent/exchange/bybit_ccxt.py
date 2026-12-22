@@ -1,6 +1,8 @@
 """Read-only CCXT transport with a request-level allowlist."""
 
 import time
+from threading import Lock
+from time import sleep as pace_delay
 from urllib.parse import urlsplit
 
 import ccxt
@@ -17,6 +19,7 @@ PUBLIC_PATHS = {
 PRIVATE_PATHS = {
     "v5/account/wallet-balance",
     "v5/account/info",
+    "v5/account/transaction-log",
     "v5/position/list",
     "v5/order/realtime",
     "v5/order/history",
@@ -61,6 +64,21 @@ class BybitReadLimit(ccxt.RateLimitExceeded):
         return data
 
 
+_gate = Lock()
+_next_request = {"private": 0.0, "public": 0.0}
+
+
+def pace(private):
+    # Shared across CCXT clients. Keep private calls independent of public refreshes.
+    group = "private" if private else "public"
+    with _gate:
+        now = time.monotonic()
+        start = max(now, _next_request[group])
+        _next_request[group] = start + (0.1 if private else 0.05)
+    if start > now:
+        pace_delay(start - now)
+
+
 class ReadOnlyBybit(ccxt.bybit):
     max_read_retries = 2
     read_retries = 0
@@ -103,6 +121,7 @@ class ReadOnlyBybit(ccxt.bybit):
         resynced = False
         while True:
             try:
+                pace(api in ("private", ["private"]))
                 return super().request(
                     path, api or ["public"], method, params or {}, config or {}
                 )

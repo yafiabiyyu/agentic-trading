@@ -61,7 +61,32 @@ class DemoTransport(ReadOnlyBybit):
             raise ValueError("Invalid bot order ID")
         elif path == "v5/order/create":
             if (
-                p.get("orderType") != "Market"
+                set(p)
+                != (
+                    {
+                        "category",
+                        "symbol",
+                        "orderLinkId",
+                        "orderType",
+                        "positionIdx",
+                        "side",
+                        "qty",
+                        "reduceOnly",
+                    }
+                    | (
+                        set()
+                        if close
+                        else {
+                            "stopLoss",
+                            "takeProfit",
+                            "tpslMode",
+                            "slTriggerBy",
+                            "tpTriggerBy",
+                        }
+                    )
+                )
+                or p.get("orderType") != "Market"
+                or not number(p.get("qty")).is_finite()
                 or p.get("positionIdx") != 0
                 or p.get("side") not in ("Buy", "Sell")
                 or number(p.get("qty")) <= 0
@@ -70,6 +95,11 @@ class DemoTransport(ReadOnlyBybit):
                     not close
                     and (
                         p.get("tpslMode") != "Full"
+                        or p.get("slTriggerBy") != "LastPrice"
+                        or p.get("tpTriggerBy") != "LastPrice"
+                        or not all(
+                            number(p[k]).is_finite() for k in ("stopLoss", "takeProfit")
+                        )
                         or number(p.get("stopLoss")) <= 0
                         or number(p.get("takeProfit")) <= 0
                     )
@@ -89,24 +119,12 @@ class DemoTransport(ReadOnlyBybit):
         return request
 
 
-class DemoReader(BybitReader):
+class WalletReader(BybitReader):
     def __init__(self, settings, *, markets_from=None):
         if not (settings.api_key and settings.api_secret):
             raise ValueError("Demo credentials required")
         super().__init__(settings, markets_from=markets_from)
-        market = self.market()
-        self.rules = instrument(market, self.client)
-        self.params = {"category": "linear", "symbol": market["id"]}
-
-    def position(self):
-        rows = self.client.private_get_v5_position_list(self.params)["result"]["list"]
-        if (
-            len(rows) != 1
-            or rows[0].get("symbol") != self.params["symbol"]
-            or str(rows[0].get("positionIdx")) != "0"
-        ):
-            raise ValueError("ONE_WAY_UNVERIFIED")
-        return rows[0]
+        self.risk = settings.risk
 
     def wallet(self):
         wallet = self.client.private_get_v5_account_wallet_balance(
@@ -124,7 +142,43 @@ class DemoReader(BybitReader):
         equity, usd = number(coin["equity"]), number(coin["usdValue"])
         if equity > 0 and usd > 0:
             equity = min(equity, number(data["totalEquity"]) * equity / usd)
+        self.margin_breach = (
+            Decimal(data["accountIMRate"]) >= self.risk.max_im_rate
+            or Decimal(data["accountMMRate"]) >= self.risk.max_mm_rate
+        )
         return equity, observed
+
+
+class DemoReader(WalletReader):
+    def __init__(self, settings, *, markets_from=None, recovery=None):
+        super().__init__(settings, markets_from=markets_from)
+        if recovery:
+            from bybit_agent.domain.trading import Instrument
+
+            self.rules = Instrument.model_validate(recovery["market"])
+            if self.rules.symbol != self.symbol:
+                raise ValueError("Recovery market mismatch")
+            self.params = {
+                "category": "linear",
+                "symbol": self.symbol.split("/")[0] + "USDT",
+            }
+        else:
+            market = self.market()
+            self.rules = instrument(market, self.client)
+            self.params = {"category": "linear", "symbol": market["id"]}
+
+    def position(self):
+        reply = self.client.private_get_v5_position_list(self.params)
+        rows = reply["result"]["list"]
+        if (
+            len(rows) != 1
+            or rows[0].get("symbol") != self.params["symbol"]
+            or str(rows[0].get("positionIdx")) != "0"
+        ):
+            raise ValueError("ONE_WAY_UNVERIFIED")
+        if not -1 <= (datetime.now(UTC) - stamp(reply["time"])).total_seconds() <= 5:
+            raise ValueError("STALE_POSITION")
+        return rows[0]
 
     def account_quote(self):
         client = self.client
@@ -166,6 +220,16 @@ class DemoReader(BybitReader):
             positions=max(positions, int(number(pos["size"]) > 0)),
             orders=orders,
             daily_blocked=False,
+            im_rate=Decimal(wallet_data["accountIMRate"]),
+            mm_rate=Decimal(wallet_data["accountMMRate"]),
+            outstanding_margin=Decimal(wallet_data["totalInitialMargin"]),
+            collateral_ok=(
+                coin.get("collateralSwitch") is True
+                and coin.get("marginCollateral") is True
+                and number(coin.get("borrowAmount")) == 0
+                and number(coin.get("spotBorrow")) == 0
+                and number(coin.get("locked")) == 0
+            ),
         )
         self.last_quote = self.market_quote()
         return account, self.last_quote
@@ -182,12 +246,17 @@ class DemoReader(BybitReader):
             observed_at=stamp(response["time"]),
             funding_rate=ticker.get("fundingRate") or None,
             next_funding_at=stamp(ticker["nextFundingTime"])
-            if ticker.get("nextFundingTime")
+            if int(ticker.get("nextFundingTime") or 0) > 0
             else None,
         )
 
     def order(self, link):
-        params = {**self.params, "orderLinkId": link}
+        return self.lookup_order("orderLinkId", link)
+
+    def lookup_order(self, field, value):
+        if field not in {"orderId", "orderLinkId"} or not value:
+            raise ValueError("Missing order identity")
+        params = {**self.params, field: value}
         for method in (
             self.client.private_get_v5_order_realtime,
             self.client.private_get_v5_order_history,
@@ -196,23 +265,70 @@ class DemoReader(BybitReader):
             if rows:
                 if (
                     len(rows) != 1
-                    or rows[0]["orderLinkId"] != link
+                    or rows[0][field] != value
                     or rows[0]["symbol"] != self.params["symbol"]
                 ):
                     raise ValueError("Ambiguous order lookup")
                 return rows[0]
         return None
 
+    def protection(self, entry_link, position):
+        """Both attached market triggers must protect the entire one-way position."""
+        found = set()
+        for row in pages(
+            self.client.private_get_v5_order_realtime, {**self.params, "limit": 50}
+        ):
+            kind = row.get("stopOrderType")
+            if kind not in {"TakeProfit", "StopLoss"}:
+                continue
+            expected = position.get("stopLoss" if kind == "StopLoss" else "takeProfit")
+            if (
+                row.get("symbol") != self.params["symbol"]
+                or row.get("parentOrderLinkId") != entry_link
+                or row.get("tpslMode") != "Full"
+                or row.get("triggerBy") != "LastPrice"
+                or row.get("orderType") != "Market"
+                or row.get("orderStatus") != "Untriggered"
+                or row.get("side") != ("Sell" if position["side"] == "Buy" else "Buy")
+                or str(row.get("positionIdx")) != "0"
+                or row.get("reduceOnly") is not True
+                or number(row.get("triggerPrice")) != number(expected)
+                or number(row.get("qty")) < number(position["size"])
+            ):
+                return False
+            found.add(kind)
+        return len(found) == 2
+
+    def transactions(self, start_ms, end_ms):
+        for row in pages(
+            self.client.private_get_v5_account_transaction_log,
+            {
+                "accountType": "UNIFIED",
+                "category": "linear",
+                "currency": "USDT",
+                "startTime": start_ms,
+                "endTime": end_ms,
+                "limit": 50,
+            },
+        ):
+            if row.get("symbol") == self.params["symbol"]:
+                yield row
+
     def fills(self, start_ms):
+        end_ms = int(datetime.now(UTC).timestamp() * 1000) + 1000
+        if end_ms - start_ms > 7 * 86_400_000:
+            raise ValueError("Execution retention window exceeded")
         rows = pages(
             self.client.private_get_v5_execution_list,
-            {**self.params, "startTime": start_ms, "limit": 100},
+            {**self.params, "startTime": start_ms, "endTime": end_ms, "limit": 100},
         )
         return [
             {
                 k: r.get(k)
                 for k in (
                     "execId",
+                    "symbol",
+                    "seq",
                     "orderId",
                     "orderLinkId",
                     "side",
@@ -234,12 +350,15 @@ class DemoReader(BybitReader):
 class DemoBroker(DemoReader):
     transport = DemoTransport
 
-    def __init__(self, settings, *, confirmed, markets_from=None):
+    def __init__(self, settings, *, confirmed, markets_from=None, recovery=None):
         if not (settings.execution.demo_enabled and confirmed):
             raise ValueError(
                 "Demo execution disabled. Requires demo_enabled and --confirm-demo"
             )
-        super().__init__(settings, markets_from=markets_from)
+        super().__init__(settings, markets_from=markets_from, recovery=recovery)
+        self.client.timeout = min(
+            3000, settings.execution.protection_deadline_seconds * 300
+        )
 
     def set_leverage(self, leverage):
         if (
