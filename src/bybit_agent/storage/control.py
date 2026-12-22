@@ -5,7 +5,7 @@ import json
 import os
 import sqlite3
 from contextlib import closing, contextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from bybit_agent.storage.database import database
@@ -35,6 +35,34 @@ def read(con, name, default=None):
         return default
     row = con.execute("SELECT payload FROM runtime WHERE name=?", (name,)).fetchone()
     return json.loads(row[0]) if row else default
+
+
+def private_pause(path):
+    """Check a shared Demo HTTP cooldown without creating or migrating a journal."""
+    if path is None or not path.is_file():
+        return 0.0
+    with closing(
+        sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=3)
+    ) as con:
+        until = read(con, "private_resume_at")
+    if until is None:
+        return 0.0
+    return max(0.0, (datetime.fromisoformat(until) - datetime.now(UTC)).total_seconds())
+
+
+def pause_private(path, seconds=610):
+    """No HTTP retries for at least ten minutes after an access refusal."""
+    until = datetime.now(UTC) + timedelta(seconds=max(610, seconds))
+    with database(path) as con:
+        init(con)
+        previous = read(con, "private_resume_at")
+        if not previous or datetime.fromisoformat(previous) < until:
+            put(con, "private_resume_at", until.isoformat())
+            con.execute(
+                "INSERT INTO alerts(at,code,detail) VALUES(?,?,?)",
+                (datetime.now(UTC).isoformat(), "BYBIT_PRIVATE_403", until.isoformat()),
+            )
+    return until
 
 
 def mode(path):
@@ -132,6 +160,10 @@ def health(settings):
                     "SELECT id,at,code,intent_id,detail FROM alerts ORDER BY id DESC LIMIT 10"
                 )
             ]
+        until = read(con, "private_resume_at")
+        if until and now < datetime.fromisoformat(until):
+            data["private_resume_at"] = until
+            data["reasons"].append("BYBIT_PRIVATE_COOLDOWN")
         if data["ledger_pending"]:
             data["reasons"].append("LEDGER_UNVERIFIED")
         needed = "supervisor" if row else "controller"

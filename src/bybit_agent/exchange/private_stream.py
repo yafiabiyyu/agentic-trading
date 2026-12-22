@@ -8,7 +8,7 @@ from contextlib import contextmanager
 
 import aiohttp
 
-from bybit_agent.storage.control import beat
+from bybit_agent.storage.control import beat, private_pause
 
 URL = "wss://stream-demo.bybit.com/v5/private"
 TOPICS = ["order", "execution", "position"]
@@ -27,6 +27,9 @@ async def consume(settings, symbol, wake, stop):
         trust_env=False, timeout=aiohttp.ClientTimeout(total=8)
     ) as client:
         while not stop.is_set():
+            if private_pause(path):
+                await asyncio.sleep(1)
+                continue
             try:
                 async with client.ws_connect(URL, max_msg_size=2**20) as ws:
                     if str(ws._response.url) != URL:
@@ -55,6 +58,8 @@ async def consume(settings, symbol, wake, stop):
                     ping = last
                     subscribed = False
                     while not stop.is_set():
+                        if private_pause(path):
+                            break
                         now = time.monotonic()
                         if now - last > 40 or (not subscribed and now - last > 10):
                             raise TimeoutError
@@ -79,6 +84,11 @@ async def consume(settings, symbol, wake, stop):
             except Exception as exc:  # noqa: BLE001 - REST fallback, no sensitive detail
                 beat(path, "stream", state="REST_FALLBACK", error=type(exc).__name__)
                 wake.set()
+                if (
+                    isinstance(exc, aiohttp.WSServerHandshakeError)
+                    and exc.status == 403
+                ):
+                    delay = 610
                 for _ in range(delay):
                     if stop.is_set():
                         return

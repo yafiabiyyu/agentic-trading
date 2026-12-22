@@ -8,7 +8,7 @@ from bybit_agent.agent.review import review_position
 from bybit_agent.exchange.demo import WalletReader
 from bybit_agent.exchange.private_stream import notifications
 from bybit_agent.execution.engine import reconcile
-from bybit_agent.storage.control import alert, beat
+from bybit_agent.storage.control import alert, beat, private_pause
 from bybit_agent.storage.database import database
 from bybit_agent.storage.intents import active
 from bybit_agent.storage.operations import claim, daily_limit, finish_event
@@ -91,6 +91,25 @@ def monitor(settings, venue, item, emit):
         notifications(settings, venue, sleep=time.sleep) as wait,
     ):
         while True:
+            if pause := private_pause(path):
+                beat(
+                    path,
+                    "supervisor",
+                    intent=ident,
+                    state="BYBIT_PRIVATE_COOLDOWN",
+                    resume_in_seconds=round(pause),
+                )
+                if last != "BYBIT_PRIVATE_COOLDOWN":
+                    emit(
+                        {
+                            "intent": ident,
+                            "status": "BYBIT_PRIVATE_COOLDOWN",
+                            "resume_in_seconds": round(pause),
+                        }
+                    )
+                    last = "BYBIT_PRIVATE_COOLDOWN"
+                time.sleep(min(5, pause))
+                continue
             reason = None
             expiry = None
             if pending and pending.done():
@@ -184,6 +203,7 @@ def monitor(settings, venue, item, emit):
                 state in {"PROTECTED", "PARTIALLY_FILLED", "RECOVERY_REQUIRED"}
                 and not sampling
                 and not force
+                and not private_pause(path)
                 and hasattr(venue, "equity_sample")
                 and time.monotonic() >= next_sample
             ):

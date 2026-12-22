@@ -8,6 +8,7 @@ from urllib.parse import urlsplit
 import ccxt
 
 from bybit_agent.config import Settings
+from bybit_agent.storage.control import pause_private, private_pause
 
 PUBLIC_PATHS = {
     "v5/market/time",
@@ -81,6 +82,7 @@ def pace(private):
 
 class ReadOnlyBybit(ccxt.bybit):
     max_read_retries = 2
+    access_journal = None
     read_retries = 0
     clock_resyncs = 0
 
@@ -119,9 +121,14 @@ class ReadOnlyBybit(ccxt.bybit):
         # Retry just the failed GET and let CCXT sign it again. Never replay a POST.
         retries = 0
         resynced = False
+        private = api in ("private", ["private"])
         while True:
+            pace(private)
+            if private and (delay := private_pause(self.access_journal)):
+                blocked = BybitReadLimit(path, 403, {}, {})
+                blocked.retry_after = delay
+                raise blocked
             try:
-                pace(api in ("private", ["private"]))
                 return super().request(
                     path, api or ["public"], method, params or {}, config or {}
                 )
@@ -142,6 +149,9 @@ class ReadOnlyBybit(ccxt.bybit):
                 retries += 1
             except BybitReadLimit as exc:
                 exc.retries = retries
+                if private and self.access_journal and exc.http_status == 403:
+                    self.session.close()
+                    pause_private(self.access_journal, exc.retry_after)
                 delay = max(2**retries, exc.retry_after)
                 if (
                     method != "GET"

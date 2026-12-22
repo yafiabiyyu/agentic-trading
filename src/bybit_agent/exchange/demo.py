@@ -125,6 +125,7 @@ class WalletReader(BybitReader):
             raise ValueError("Demo credentials required")
         super().__init__(settings, markets_from=markets_from)
         self.risk = settings.risk
+        self.client.access_journal = settings.storage.database_path
 
     def wallet(self):
         wallet = self.client.private_get_v5_account_wallet_balance(

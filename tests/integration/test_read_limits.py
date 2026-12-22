@@ -106,6 +106,41 @@ def test_private_read_recalibrates_clock_only_once(monkeypatch, final_code):
     assert client.read_retries == client.clock_resyncs == 1
 
 
+def test_private_403_stops_other_clients_until_cooldown_expires(monkeypatch, tmp_path):
+    from datetime import UTC, datetime, timedelta
+
+    from bybit_agent.exchange.demo import WalletReader
+    from bybit_agent.storage.control import beat, health, private_pause
+
+    settings = Settings(
+        _env_file=None,
+        storage={"database_path": tmp_path / "demo.db"},
+        api_key="test",
+        api_secret="test",
+    )
+    first = WalletReader(settings).client
+    calls, _ = mock_http(monkeypatch, first, [(403, 0, {})])
+    with pytest.raises(BybitReadLimit):
+        first.private_get_v5_account_info()
+    assert len(calls) == 1 and private_pause(settings.storage.database_path) >= 600
+    assert "BYBIT_PRIVATE_COOLDOWN" in health(settings)["reasons"]
+    new = WalletReader(settings).client
+    second, _ = mock_http(monkeypatch, new, [(200, 0, {})])
+    with pytest.raises(BybitReadLimit) as err:
+        new.private_get_v5_account_info()
+    assert err.value.blocked and not second
+    beat_time = datetime.now(UTC) - timedelta(seconds=2)
+    from bybit_agent.storage.control import put
+    from bybit_agent.storage.database import database
+
+    with database(settings.storage.database_path) as con:
+        put(con, "private_resume_at", beat_time.isoformat())
+    beat(settings.storage.database_path, "controller")
+    assert health(settings)["status"] == "HEALTHY"
+    assert new.private_get_v5_account_info()["retCode"] == 0
+    assert second == ["GET"]
+
+
 def test_nonce_never_replays_a_write(monkeypatch):
     client = DemoTransport({"apiKey": "test", "secret": "test"})
     client.urls["api"]["private"] = "https://api-demo.bybit.com"
