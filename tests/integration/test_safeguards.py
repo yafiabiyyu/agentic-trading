@@ -363,6 +363,39 @@ def test_watchdog_is_passive_without_consent_and_takes_over_only_stale_intents(
     assert "bybit_demo_active_intent 1" in metrics and item["id"] not in metrics
 
 
+def test_supervisor_waits_out_private_restriction_and_keeps_heartbeat(
+    settings, monkeypatch
+):
+    from bybit_agent.storage.control import pause_private
+
+    v, item = opened(settings)
+    v.position = Mock(side_effect=AssertionError("no network during cooldown"))
+    pause_private(settings.storage.database_path)
+
+    def interrupt(_):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(monitor, "time", SimpleNamespace(sleep=interrupt))
+    with pytest.raises(KeyboardInterrupt):
+        monitor.monitor(settings, v, item, lambda _: None)
+    assert not v.position.called
+    assert (
+        health(settings)["components"]["supervisor"]["state"]
+        == "BYBIT_PRIVATE_COOLDOWN"
+    )
+    assert len(v.sent) == 1
+
+
+def test_resume_uses_frozen_rules_for_legacy_intent(settings):
+    from bybit_agent.storage.intents import recovery_input
+
+    _, item = opened(settings)
+    market = item.pop("market")
+    assert recovery_input(settings.storage.database_path, item) == {"market": market}
+    item["symbol"] = "OTHER/USDT:USDT"
+    assert recovery_input(settings.storage.database_path, item) is None
+
+
 def test_trigger_requires_full_size_parent_and_correct_trigger():
     venue = object.__new__(DemoReader)
     venue.params = {"symbol": "ONEUSDT"}

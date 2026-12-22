@@ -9,7 +9,7 @@ def watchdog(settings, confirmed, emit):
     from bybit_agent.exchange.demo import DemoBroker
     from bybit_agent.execution.monitor import resume
     from bybit_agent.scheduler import for_symbol
-    from bybit_agent.storage.intents import active
+    from bybit_agent.storage.intents import active, recovery_input
 
     if confirmed and not settings.execution.demo_enabled:
         raise ValueError("Enable Demo execution before confirming recovery")
@@ -40,7 +40,7 @@ def watchdog(settings, confirmed, emit):
                         broker = DemoBroker(
                             s,
                             confirmed=True,
-                            recovery=item if item.get("market") else None,
+                            recovery=recovery_input(path, item),
                         )
                         resume(s, broker, emit)
                         last = None

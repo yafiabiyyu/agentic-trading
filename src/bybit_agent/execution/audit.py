@@ -6,7 +6,7 @@ from decimal import Decimal
 
 from bybit_agent.storage.control import update_pending
 from bybit_agent.storage.database import database
-from bybit_agent.storage.intents import stored_fills
+from bybit_agent.storage.intents import recovery_input, stored_fills
 from bybit_agent.storage.operations import encode
 
 
@@ -96,6 +96,6 @@ def audit_closed(settings, ident):
     item = json.loads(row[0])
     reader = DemoReader(
         for_symbol(settings, item["symbol"]),
-        recovery=item if item.get("market") else None,
+        recovery=recovery_input(path, item),
     )
     return check_ledger(path, reader, item)

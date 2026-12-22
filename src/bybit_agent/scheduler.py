@@ -22,7 +22,7 @@ from bybit_agent.market.universe import scan
 from bybit_agent.opportunities import Candidate, choose
 from bybit_agent.storage.control import alert, beat, entry_blocked
 from bybit_agent.storage.database import save_snapshot
-from bybit_agent.storage.intents import active
+from bybit_agent.storage.intents import active, recovery_input
 from bybit_agent.storage.operations import claim, finish_event, recover
 
 PERIOD = 900_000
@@ -304,7 +304,7 @@ def cycle(
                     DemoBroker(
                         scoped,
                         confirmed=confirmed,
-                        recovery=current if current.get("market") else None,
+                        recovery=recovery_input(path, current),
                     ),
                     emit,
                 )

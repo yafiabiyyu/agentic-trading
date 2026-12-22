@@ -16,6 +16,20 @@ def active(path):
     return json.loads(row[0]) if row else None
 
 
+def recovery_input(path, item):
+    """Use the last eligible, pre-submit risk check to resume an older v5 intent."""
+    if item.get("market"):
+        return item
+    with database(path) as con:
+        row = con.execute(
+            """SELECT json_extract(payload,'$.market') FROM risk_checks
+             WHERE decision_id=? AND checked_at<=? AND json_extract(payload,'$.verdict.allowed')=1
+             AND json_extract(payload,'$.market.symbol')=? ORDER BY checked_at DESC,id DESC LIMIT 1""",
+            (item["decision_id"], item["created"], item["symbol"]),
+        ).fetchone()
+    return {"market": json.loads(row[0])} if row else None
+
+
 class Conflict(RuntimeError):
     """Another worker owns this transition."""
 

@@ -402,7 +402,7 @@ def dispatch(settings, args):
         from bybit_agent.exchange.demo import DemoBroker, DemoReader
         from bybit_agent.execution.monitor import resume, summary
         from bybit_agent.scheduler import for_symbol
-        from bybit_agent.storage.intents import active
+        from bybit_agent.storage.intents import active, recovery_input
 
         item = active(path)
         if not item:
@@ -421,7 +421,7 @@ def dispatch(settings, args):
                 DemoBroker(
                     scoped,
                     confirmed=True,
-                    recovery=item if item.get("market") else None,
+                    recovery=recovery_input(path, item),
                 ),
                 emit,
             )
@@ -429,7 +429,7 @@ def dispatch(settings, args):
                 emit(result)
                 raise SystemExit(1)
             return result
-        reader = DemoReader(scoped, recovery=item if item.get("market") else None)
+        reader = DemoReader(scoped, recovery=recovery_input(path, item))
         order = reader.order("bae" + item["id"])
         position = reader.position()
         return {
