@@ -108,7 +108,7 @@ class Venue:
         self.sent.append((link, side, qty, kwargs))
         if self.timeout:
             raise TimeoutError("secret")
-        return "order"
+        return "other" if kwargs.get("close") else "order"
 
     def cancel(self, link):
         self.cancelled.append(link)
@@ -137,7 +137,7 @@ class Venue:
                 "execPrice": "100",
                 "execType": "Trade",
                 "execQty": qty,
-                "execFee": "0.1",
+                "execFee": "0",
                 "execTime": "100",
                 "orderLinkId": self.sent[0][0],
                 "orderId": "order",
@@ -206,7 +206,7 @@ def test_leverage_verification_and_refresh(settings):
 
     def change(leverage):
         v.account.leverage = leverage
-        v.quote.ask = v.quote.bid = D(102)
+        v.quote.ask = v.quote.bid = v.quote.mark = D(102)
 
     v.set_leverage = change
     assert "ENTRY_DEVIATION" in submit_entry(settings, v, d)["reasons"]
@@ -237,6 +237,7 @@ def test_timeout_restart_protection_close_and_ledger(settings):
             orderLinkId=v.sent[-1][0],
             side="Sell",
             execPrice="104",
+            execFee="0.2",
             execTime="102",
             closedSize="1.25",
         )
@@ -328,8 +329,10 @@ def test_report_and_reflection_do_not_reenter_market(settings, monkeypatch):
                 orderLinkId="",
                 side="Sell",
                 execPrice="104",
+                execFee="0.2",
                 closedSize="1.25",
                 stopOrderType="TakeProfit",
+                parentOrderLinkId=v.sent[0][0],
             ),
         ]
     )
@@ -365,12 +368,11 @@ def test_frozen_sample_latches_loss_without_stopping_monitor(settings, monkeypat
     path = settings.storage.database_path
     assert not daily_limit(path, now, D(1000), 0.01)
     reader = SimpleNamespace(equity_sample=lambda: (D(980), now))
-    monkeypatch.setattr(monitor, "DemoReader", lambda *a, **k: reader)
-    assert monitor.sample_equity(settings, None, "intent")
+    assert monitor.sample_equity(settings, reader, "intent")
     assert daily_limit(path, now, D(1000), 0.01)
     reader.equity_sample = lambda: (D(900), now - timedelta(minutes=1))
     with pytest.raises(ValueError, match="Stale"):
-        monitor.sample_equity(settings, None, "intent")
+        monitor.sample_equity(settings, reader, "intent")
 
 
 def test_demo_transport_signs_only_expected_demo_writes(settings):
@@ -402,7 +404,13 @@ def test_demo_transport_signs_only_expected_demo_writes(settings):
     }
     with pytest.raises(ValueError):
         c.sign("v5/order/create", ["private"], "POST", order)
-    order.update(stopLoss="95", takeProfit="110", tpslMode="Full")
+    order.update(
+        stopLoss="95",
+        takeProfit="110",
+        tpslMode="Full",
+        slTriggerBy="LastPrice",
+        tpTriggerBy="LastPrice",
+    )
     assert (
         c.sign("v5/order/create", ["private"], "POST", order)["url"]
         == "https://api-demo.bybit.com/v5/order/create"
@@ -635,7 +643,9 @@ def shortlist(settings, monkeypatch):
             raise TimeoutError
         if state.delayed:
             state.venues[symbols[1]].quote.ask = D(105)
-            state.venues[symbols[1]].quote.bid = D(105)
+            state.venues[symbols[1]].quote.bid = state.venues[symbols[1]].quote.mark = (
+                D(105)
+            )
         return SimpleNamespace(
             status="COMPLETED",
             content={
@@ -755,7 +765,9 @@ def test_dry_run_reads_only_and_does_not_consume_real_scan(settings, shortlist):
 def test_scan_skips_expired_failed_rejected_and_empty(shortlist):
     shortlist.actions = ["EXPIRED", "FAILED", "LONG"]
     shortlist.venues[shortlist.symbols[2]].quote.ask = D(102)
-    shortlist.venues[shortlist.symbols[2]].quote.bid = D(102)
+    shortlist.venues[shortlist.symbols[2]].quote.bid = shortlist.venues[
+        shortlist.symbols[2]
+    ].quote.mark = D(102)
     result = shortlist.run()
     assert result[0]["reasons"] == ["EXPIRED"]
     assert result[1]["status"] == "FAILED"
