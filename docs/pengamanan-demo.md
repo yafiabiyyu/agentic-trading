@@ -55,11 +55,18 @@ Gunakan process manager OS untuk memulai ulang proses yang keluar, dengan jeda d
 | Gejala | Tindakan |
 |---|---|
 | `STALE_SUPERVISOR`, `STALE_WALLET` | Cek pemilik lock, jam OS, akses Demo, margin dan SL/TP aktual. Hentikan entry selama investigasi. |
+| `BYBIT_PRIVATE_COOLDOWN` | Akses HTTP privat ditolak (403). Periksa `private_resume_at` pada `health` dan cek proteksi dari aplikasi Demo bila tersedia. Hindari menyalakan klien lain atau menghapus jurnal untuk mengulang request. |
 | `REST_FALLBACK` | Periksa WebSocket privat dan latensi REST. Rekonsiliasi tetap menggunakan data REST. |
 | `UNKNOWN`, `CLOSE_UNRESOLVED` | Cari order lewat orderLinkId, riwayat dan fill. Jangan mengirim ulang order ambigu. |
 | `FOREIGN_POSITION`, `POSITION_REPLACED`, `UNATTRIBUTED_FILL` | Bandingkan arah, jumlah, identitas posisi serta parent order. Bot menahan lock. Jangan memaksa jurnal menjadi CLOSED. |
 | `LEDGER_UNVERIFIED` | Tunggu transaksi tersedia, jalankan audit ulang. Selidiki selisih ID, biaya, funding dan cash flow. Hanya hasil MATCHED yang melepas penguncian ledger. |
 | `DAILY_LOSS_LIMIT` | Periksa ekuitas dan transfer hari UTC itu. Pemulihan ekuitas tidak menghapus blokir harian. |
+
+## Saat Bybit membatasi akses
+
+HTTP 403 dapat memiliki beberapa penyebab. Lihat [kode error Bybit](https://bybit-exchange.github.io/docs/v5/error) dan [aturan pembatasan akses](https://bybit-exchange.github.io/docs/v5/rate-limit). Pada GET privat yang menerima 403, klien Demo mencatat jeda minimal 610 detik atau lebih sesuai respons server. Jeda tersimpan di jurnal dan berlaku juga setelah proses dimulai ulang. Supervisor tetap memegang lock dan menulis heartbeat. Selama jeda, perubahan posisi tidak bisa diverifikasi dan close dari aplikasi dapat tertunda. Pemeriksaan lokal `health` tetap berjalan. Setelah jeda, rekonsiliasi memeriksa posisi, order dan fill sebelum melanjutkan. Penolakan berulang memerlukan pemeriksaan akses oleh operator.
+
+Untuk intent v5 lama tanpa metadata instrumen, pemantau dapat memakai aturan instrumen dari pemeriksaan risiko yang disetujui terakhir sebelum submit untuk simbol dan keputusan yang sama. Jalur ini mengurangi ketergantungan pada API market saat memulihkan pengawasan.
 
 ## Cara kerja perlindungan
 

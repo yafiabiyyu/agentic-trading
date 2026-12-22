@@ -6,7 +6,7 @@ pengamatan yang selesai.
 
 ## Verifikasi 22 Desember 2026
 
-- Verifikasi terakhir meluluskan 157 tes lokal. Gunakan CI dan `uv run --locked pytest -q` untuk jumlah terkini. Cakupannya meliputi recovery setelah timeout submit, cancel bersamaan dengan
+- Verifikasi terakhir meluluskan 160 tes lokal. Gunakan CI dan `uv run --locked pytest -q` untuk jumlah terkini. Cakupannya meliputi recovery setelah timeout submit, cancel bersamaan dengan
   fill, proteksi hilang, partial fill, biaya, funding, jurnal, review dan
   pemisahan periode eksperimen. Lihat [tes eksperimen](tests/integration/test_forward.py)
   serta [tes eksekusi](tests/integration/test_trading.py).
