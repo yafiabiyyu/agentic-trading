@@ -32,6 +32,9 @@ class AnalysisSettings(Model):
     max_entry_deviation_fraction: float = Field(default=0.0015, gt=0, lt=1)
     max_output_tokens: int = Field(default=5000, ge=256, le=16000)
     max_review_output_tokens: int = Field(default=4096, ge=256, le=16000)
+    max_provider_retries: int = Field(default=1, ge=0, le=3)
+    provider_retry_delay_seconds: float = Field(default=1.0, ge=0, le=5)
+    daily_token_budget: int | None = Field(default=None, ge=0)
 
 
 class RiskSettings(Model):

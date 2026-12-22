@@ -169,6 +169,39 @@ def recover(path, now=None):
     return {"abandoned_runs": count, "abandoned_events": events}
 
 
+def _usage_table(con):
+    con.execute("""CREATE TABLE IF NOT EXISTS llm_usage (
+        day TEXT PRIMARY KEY, tokens INTEGER NOT NULL)""")
+
+
+def llm_usage(path, now=None):
+    """Reported LLM tokens spent on the current UTC day; zero when unrecorded."""
+    day = (now or datetime.now(UTC)).astimezone(UTC).date().isoformat()
+    with database(path) as con:
+        if not con.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='llm_usage'"
+        ).fetchone():
+            return 0
+        row = con.execute("SELECT tokens FROM llm_usage WHERE day=?", (day,)).fetchone()
+    return int(row[0]) if row else 0
+
+
+def add_llm_usage(path, tokens, now=None):
+    """Add reported provider tokens to the current day's counter."""
+    day = (now or datetime.now(UTC)).astimezone(UTC).date().isoformat()
+    tokens = max(0, int(tokens))
+    with database(path) as con:
+        _usage_table(con)
+        if tokens:
+            con.execute(
+                """INSERT INTO llm_usage VALUES(?,?) ON CONFLICT(day)
+                DO UPDATE SET tokens=tokens+excluded.tokens""",
+                (day, tokens),
+            )
+        row = con.execute("SELECT tokens FROM llm_usage WHERE day=?", (day,)).fetchone()
+    return int(row[0]) if row else 0
+
+
 def daily_limit(path, now, equity, fraction, *, record=True):
     return daily_remaining(path, now, equity, fraction, record=record) <= 0
 

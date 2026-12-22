@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import time
 
 from bybit_agent.agent.analysis import (
     quiet_provider_logs,
@@ -9,7 +10,9 @@ from bybit_agent.agent.analysis import (
     usage,
     validate_proposal,
 )
+from bybit_agent.agent.budget import ensure_budget, record_usage
 from bybit_agent.agent.factory import build_agent
+from bybit_agent.agent.retry import complete
 from bybit_agent.agent.tools import SnapshotTools
 from bybit_agent.storage.database import load_snapshot
 
@@ -24,16 +27,26 @@ async def compare_snapshot(settings, sid, model_id):
     )
     with quiet_provider_logs():
         try:
+            ensure_budget(settings)
             agent = build_agent(scoped, tools, prefetched=True)
             from pydantic import ValidationError
 
             from bybit_agent.agent.analysis import AnalysisError
 
             costs = {}
+            deadline = time.monotonic() + settings.analysis.timeout_seconds
             async with asyncio.timeout(settings.analysis.timeout_seconds):
                 for attempt in range(2):
-                    output = await agent.arun(message, stream=False)
-                    for k, v in usage(output).items():
+                    output, _ = await complete(
+                        agent,
+                        message,
+                        remaining=lambda: deadline - time.monotonic(),
+                        retries=settings.analysis.max_provider_retries,
+                        delay=settings.analysis.provider_retry_delay_seconds,
+                    )
+                    measured = usage(output)
+                    record_usage(settings, measured)
+                    for k, v in measured.items():
                         costs[k] = costs.get(k, 0) + v
                     try:
                         validated = validate_proposal(output, tools, prefetched=True)

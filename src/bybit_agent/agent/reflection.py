@@ -1,19 +1,21 @@
 """Post-trade opinions are never read by the entry, risk or execution paths."""
 
-import asyncio
 import hashlib
+import time
 from datetime import UTC, datetime
 
 from agno.agent import Agent
 from pydantic import Field
 
 from bybit_agent.agent.analysis import AnalysisError, quiet_provider_logs, usage
+from bybit_agent.agent.budget import BudgetExceeded, ensure_budget, record_usage
 from bybit_agent.agent.factory import (
     EvidenceFirstChat,
     model_options,
     prompt_text,
     validate_llm_settings,
 )
+from bybit_agent.agent.retry import complete
 from bybit_agent.agent.schemas import QualitativeText
 from bybit_agent.config import Model
 from bybit_agent.storage.operations import encode
@@ -29,6 +31,10 @@ class Opinion(Model):
 
 async def reflect(settings, evidence):
     validate_llm_settings(settings)
+    try:
+        ensure_budget(settings)
+    except BudgetExceeded:
+        raise AnalysisError("LLM_BUDGET_EXHAUSTED") from None
     prompt = prompt_text(VERSION)
     with quiet_provider_logs():
         try:
@@ -45,10 +51,16 @@ async def reflect(settings, evidence):
                 add_history_to_context=False,
                 add_datetime_to_context=False,
             )
-            result = await asyncio.wait_for(
-                agent.arun(encode(evidence), stream=False),
-                settings.analysis.timeout_seconds,
+            deadline = time.monotonic() + settings.analysis.timeout_seconds
+            result, _ = await complete(
+                agent,
+                encode(evidence),
+                remaining=lambda: deadline - time.monotonic(),
+                retries=settings.analysis.max_provider_retries,
+                delay=settings.analysis.provider_retry_delay_seconds,
             )
+            measured = usage(result)
+            record_usage(settings, measured)
             if result.status != "COMPLETED":
                 raise AnalysisError("REFLECTION_INCOMPLETE")
             content = result.content
@@ -57,6 +69,8 @@ async def reflect(settings, evidence):
                 if isinstance(content, str)
                 else Opinion.model_validate(content)
             )
+        except AnalysisError:
+            raise
         except Exception:  # noqa: BLE001 - do not propagate raw gateway responses
             raise AnalysisError("REFLECTION_FAILED") from None
     return {
@@ -65,5 +79,5 @@ async def reflect(settings, evidence):
         "prompt": VERSION,
         "prompt_hash": hashlib.sha256(prompt.encode()).hexdigest(),
         "opinion": opinion.model_dump(mode="json"),
-        "usage": usage(result),
+        "usage": measured,
     }

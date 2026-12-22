@@ -57,7 +57,17 @@ uv run bybit-agent diagnose --config configs/demo.example.toml  # smoke manual, 
 - `finish_analysis_run` hanya valid untuk run berstatus RUNNING; keputusan hanya
   dipublikasikan saat SUCCEEDED; run gagal tidak boleh menulis `decisions`.
 - Evidence ID harus ada di sesi tool; maksimal 1 koreksi dan hanya untuk
-  ValidationError/UNKNOWN_EVIDENCE/MISSING_TREND_EVIDENCE/EMA_COMPARISON_MISMATCH.
+  ValidationError/UNKNOWN_EVIDENCE/INCOMPLETE_EVIDENCE/ENTRY_QUOTE_MISMATCH/
+  MISSING_TREND_EVIDENCE/EMA_COMPARISON_MISMATCH. Ranking juga mendapat 1 koreksi
+  dalam batas `schedule.ranking_timeout_seconds`.
+- Retry provider terbatas (`agent/retry.py`): hanya untuk timeout/koneksi/429/5xx,
+  default 1 retry + delay 1 dtk, wajib muat dalam anggaran waktu yang sama; 4xx
+  lain dan native JSON Schema tidak di-retry.
+- `analysis.daily_token_budget` (opsional) memblokir semua alur LLM berbayar
+  (`analysis`, `review`, `ranking`, `reflection`, `comparison`) saat total token
+  hari UTC mencapai batas; token dicatat di tabel `llm_usage` dan melewati batas
+  memicu alert `LLM_BUDGET_EXHAUSTED`. Satu alur yang sedang berjalan bisa
+  melewati batas; alur berikutnya ditolak.
 - Geometri: LONG `stop < entry < target`; SHORT `target < entry < stop`;
   WAIT semua plan null.
 - Jangan pernah log/echo secret, raw provider error, atau raw input Pydantic —

@@ -151,8 +151,9 @@ uv run --locked bybit-agent history --limit 10
    beberapa, [ranker](../src/bybit_agent/agent/ranking.py) membandingkan tren,
    momentum, jarak stop dan target terhadap ATR, reward/risk neto, biaya,
    deviasi harga, spread serta likuiditas. Model mengurutkan semua simbol
-   dan memilih SELECT atau WAIT. Output tidak valid atau melewati batas waktu
-   `schedule.ranking_timeout_seconds` menghentikan entry.
+   dan memilih SELECT atau WAIT. Output tidak valid mendapat satu koreksi dengan
+   kandidat yang sama; bila tetap tidak valid atau melewati batas waktu
+   `schedule.ranking_timeout_seconds`, entry dihentikan.
 4. `--dry-run` memakai kuota model dan menyimpan snapshot, keputusan dan event
    `preview` serta `ranking_preview` di SQLite. Mode ini tidak membuat order,
    mengubah leverage, memperbarui batas harian atau memakai jatah eksekusi candle.

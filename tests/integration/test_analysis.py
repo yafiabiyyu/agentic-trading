@@ -296,6 +296,7 @@ def test_provider_diagnostics_survive_scheduler_history(tmp_path):
 def test_scan_prefetch_and_safe_gateway_errors(tmp_path, scenario):
     settings, sid = setup_run(tmp_path)
     settings.llm_structured_outputs = scenario == "native"
+    settings.analysis.provider_retry_delay_seconds = 0
     requests = []
 
     def handler(request):
@@ -389,13 +390,15 @@ def test_scan_prefetch_and_safe_gateway_errors(tmp_path, scenario):
         assert error.value.provider_details["provider_failure"] == category
         assert error.value.provider_details.get("provider_http_codes", []) == codes
         assert "sensitive-" not in str(error.value)
-    assert len(requests) == (2 if scenario == "unsupported" else 1)
+    transient = scenario in {"server", "connection", "timeout"}
+    assert len(requests) == (2 if scenario == "unsupported" or transient else 1)
     with database(settings.storage.database_path) as con:
         raw = con.execute("SELECT payload FROM analysis_runs").fetchone()[0]
         assert "sensitive-" not in raw
         audit = json.loads(raw)
         assert len(audit["tool_calls"]) == 3
         assert len(audit["provider_requests"]) == len(requests)
+        assert audit.get("provider_retries", 0) == int(transient)
         assert audit["prompt_version"] == "entry_scan_v3"
         assert con.execute("SELECT count(*) FROM decisions").fetchone()[0] == int(
             scenario in {"success", "unsupported"}

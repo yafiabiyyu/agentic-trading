@@ -101,7 +101,10 @@ calling manual pada kandidat, atur `TRADING_SCHEDULE__PREFETCH_EVIDENCE=false`.
 Jika gateway secara eksplisit menolak parameter `response_format` dengan HTTP 400
 saat mode JSON biasa, adapter mencoba sekali lagi tanpa parameter itu dalam
 batas waktu yang sama. Validasi Pydantic tetap wajib. Mode native JSON Schema
-tidak diturunkan. Koneksi terputus, timeout dan HTTP 5xx tidak memicu retry ini.
+tidak diturunkan. Di luar itu, kegagalan transien provider (timeout, koneksi,
+429, atau HTTP 5xx) diulang terbatas oleh `agent/retry.py`: default satu retry
+dengan jeda 1 detik (berlipat), hanya bila jeda masih muat dalam sisa anggaran
+waktu pemanggil. HTTP 4xx lain dan error validasi tidak diulang.
 Lihat [alur pemeringkatan](operasi-demo.md#opportunity-ranking-di-run-demo).
 
 ## Flow dan validasi analisis manual
@@ -166,9 +169,17 @@ Pemeriksaan ini tidak menilai seluruh interpretasi kualitatif atau profitabilita
 
 Default batas waktu 60 detik, 8 tool calls, max output tokens 5000, dan expiry
 90 detik sejak cutoff snapshot. Runtime memakai timeout async dan menolak hasil
-yang expired. Jika data/provider lambat, periksa batas ini berdasarkan observasi;
-tidak ada retry jaringan otomatis. Satu koreksi schema/bukti/EMA diizinkan dalam
-budget waktu yang sama; kegagalan kedua tetap ditolak.
+yang expired. Retry transien default satu kali dengan jeda 1 detik
+(`analysis.max_provider_retries`, `analysis.provider_retry_delay_seconds`) dan
+selalu memakai sisa anggaran yang sama. Satu koreksi schema/bukti/EMA diizinkan
+dalam budget waktu yang sama; kegagalan kedua tetap ditolak.
+
+`analysis.daily_token_budget` (default kosong) membatasi total token LLM per hari
+UTC yang dilaporkan provider. Token dicatat di tabel `llm_usage`; saat batas
+terlewati, alert `LLM_BUDGET_EXHAUSTED` dicatat dan alur LLM berikutnya
+(analisis, review, ranking, refleksi, comparison) ditolak. Satu alur yang sedang
+berjalan masih dapat melewati batas. Token yang tidak dilaporkan provider tidak
+terhitung.
 
 ## Audit
 

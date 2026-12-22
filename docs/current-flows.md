@@ -167,6 +167,11 @@ harga/action secara deterministik dan tidak mengubah error menjadi WAIT.
 Seluruh run dan koreksi berbagi timeout default 60 detik dan expiry 90 detik sejak
 cutoff. Maksimal 8 successful tool calls pada sesi; framework juga membatasi tool
 calls. Batas output default 5000 token berlaku per request analisis dan 4096 untuk review.
+Kegagalan transien provider (timeout, koneksi, 429, HTTP 5xx) diulang maksimal
+`analysis.max_provider_retries` (default 1) dengan jeda berlipat yang harus muat
+dalam sisa anggaran; audit mencatat `provider_retries`. Token yang dilaporkan
+provider dicatat harian di `llm_usage`; bila `analysis.daily_token_budget` diisi
+dan batas tercapai, alur LLM berikutnya ditolak `LLM_BUDGET_EXHAUSTED` dan alert dicatat.
 
 | Kondisi | Hasil |
 |---|---|
@@ -175,7 +180,8 @@ calls. Batas output default 5000 token berlaku per request analisis dan 4096 unt
 | Invalid schema/evidence pertama | Satu koreksi dalam sisa waktu |
 | Invalid kedua atau required tools hilang | FAILED; tidak ada keputusan |
 | Timeout analisis | TIMEOUT; tidak ada keputusan |
-| Provider/runtime error atau output incomplete | FAILED; tidak ada keputusan |
+| Provider/runtime error atau output incomplete | FAILED; tidak ada keputusan (setelah retry transien terbatas) |
+| Total token harian mencapai `analysis.daily_token_budget` | Alur LLM baru ditolak `LLM_BUDGET_EXHAUSTED`; alert dicatat |
 | Hasil melewati expiry | FAILED dengan EXPIRED |
 | Proses dihentikan paksa | Dapat meninggalkan RUNNING; gunakan `recover` untuk run yang melewati timeout dan masa tenggang |
 

@@ -14,6 +14,10 @@ timeout_seconds = 60
 max_tool_calls = 8
 max_output_tokens = 5000
 max_review_output_tokens = 4096
+max_provider_retries = 1
+provider_retry_delay_seconds = 1.0
+# Batas token LLM per hari UTC. Kosongkan untuk tanpa batas.
+# daily_token_budget = 2000000
 plan_ttl_seconds = 90
 max_quote_age_seconds = 5
 max_entry_deviation_fraction = 0.0015

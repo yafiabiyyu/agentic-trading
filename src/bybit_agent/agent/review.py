@@ -3,6 +3,7 @@
 import asyncio
 import hashlib
 import json
+import time
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
@@ -15,7 +16,9 @@ from bybit_agent.agent.analysis import (
     usage,
     validate_proposal,
 )
+from bybit_agent.agent.budget import BudgetExceeded, ensure_budget, record_usage
 from bybit_agent.agent.factory import REVIEW_VERSION, build_agent, prompt_text
+from bybit_agent.agent.retry import complete
 from bybit_agent.agent.schemas import PositionReview
 from bybit_agent.agent.tools import SnapshotTools
 from bybit_agent.exchange.demo import DemoReader
@@ -36,6 +39,7 @@ def review_position(settings, item):
         "prompt_hash": hashlib.sha256(prompt_text(REVIEW_VERSION).encode()).hexdigest(),
     }
     try:
+        ensure_budget(settings)
         reader = DemoReader(settings)
         reader.last_quote = reader.market_quote()
         snap = collect_snapshot(reader, path)
@@ -97,10 +101,22 @@ def review_position(settings, item):
                     settings.analysis.timeout_seconds,
                     (expiry - datetime.now(UTC)).total_seconds(),
                 )
+                deadline = time.monotonic() + max(0.0, timeout)
                 async with asyncio.timeout(timeout):
                     for attempt in range(2):
-                        output = await agent.arun(encode(request), stream=False)
-                        for key, value in usage(output).items():
+                        output, retried = await complete(
+                            agent,
+                            encode(request),
+                            remaining=lambda: deadline - time.monotonic(),
+                            retries=settings.analysis.max_provider_retries,
+                            delay=settings.analysis.provider_retry_delay_seconds,
+                        )
+                        if retried:
+                            result["provider_retries"] = (
+                                result.get("provider_retries", 0) + retried
+                            )
+                        measured = usage(output)
+                        for key, value in measured.items():
                             result["usage"][key] = result["usage"].get(key, 0) + value
                         try:
                             return validate_proposal(
@@ -135,8 +151,12 @@ def review_position(settings, item):
                 review=proposal.model_dump(mode="json"),
                 valid_until=expiry.isoformat(),
             )
+    except BudgetExceeded:
+        result["error_code"] = "LLM_BUDGET_EXHAUSTED"
+        result["error_type"] = "BudgetExceeded"
     except Exception as exc:  # noqa: BLE001 - redact all provider errors
         result["error_type"] = type(exc).__name__
+    record_usage(settings, result.get("usage"))
     if tools:
         result.update(tool_calls=tools.calls, tool_errors=tools.errors)
     if agent:

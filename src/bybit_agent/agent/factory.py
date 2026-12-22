@@ -63,8 +63,11 @@ class EvidenceFirstChat(OpenAILike):
 
     def _parse_provider_response(self, response, response_format=None):
         parsed = super()._parse_provider_response(response, response_format)
-        reason = response.choices[0].finish_reason
-        if reason in {"length", "stop", "tool_calls", "content_filter"}:
+        choices = getattr(response, "choices", None) or []
+        reason = choices[0].finish_reason if choices else None
+        if reason in {"length", "stop", "tool_calls", "content_filter"} and (
+            parsed.provider_data is not None
+        ):
             parsed.provider_data["finish_reason"] = reason
         return parsed
 

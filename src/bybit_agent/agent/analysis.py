@@ -13,6 +13,7 @@ from uuid import uuid4
 
 from pydantic import ValidationError
 
+from bybit_agent.agent.budget import BudgetExceeded, ensure_budget, record_usage
 from bybit_agent.agent.factory import (
     PROMPT_VERSION,
     SCAN_VERSION,
@@ -20,6 +21,7 @@ from bybit_agent.agent.factory import (
     prompt_text,
     validate_llm_settings,
 )
+from bybit_agent.agent.retry import complete
 from bybit_agent.agent.schemas import EntryDecision
 from bybit_agent.agent.tools import SnapshotTools
 from bybit_agent.config import Settings
@@ -178,6 +180,10 @@ async def analyze_snapshot(
     settings: Settings, snapshot_id: str, *, agent_factory=build_agent, prefetch=False
 ) -> dict:
     validate_llm_settings(settings)
+    try:
+        ensure_budget(settings)
+    except BudgetExceeded:
+        raise AnalysisError("LLM_BUDGET_EXHAUSTED") from None
     path = settings.storage.database_path
     snapshot = load_snapshot(path, snapshot_id)
     started_at = datetime.now(UTC)
@@ -256,18 +262,29 @@ async def analyze_snapshot(
                 agent = agent_factory(settings, tools)
             message = json.dumps(request, separators=(",", ":"), allow_nan=False)
             audit["attempts"] = []
-            for attempt in range(2):
-                remaining = min(
+
+            def remaining_budget():
+                return min(
                     settings.analysis.timeout_seconds - (time.monotonic() - timer),
                     (valid_until - datetime.now(UTC)).total_seconds(),
                 )
-                if remaining <= 0:
-                    raise TimeoutError
-                output = await asyncio.wait_for(
-                    agent.arun(message, stream=False), timeout=remaining
+
+            for attempt in range(2):
+                output, retried = await complete(
+                    agent,
+                    message,
+                    remaining=remaining_budget,
+                    retries=settings.analysis.max_provider_retries,
+                    delay=settings.analysis.provider_retry_delay_seconds,
                 )
-                for key, tokens in usage(output).items():
+                if retried:
+                    audit["provider_retries"] = (
+                        audit.get("provider_retries", 0) + retried
+                    )
+                measured = usage(output)
+                for key, tokens in measured.items():
                     audit["usage"][key] = audit["usage"].get(key, 0) + tokens
+                record_usage(settings, measured)
                 provider_status = getattr(output, "status", "COMPLETED")
                 if provider_status != "COMPLETED":
                     # Agno can return ERROR rather than raising a gateway exception.
@@ -280,6 +297,15 @@ async def analyze_snapshot(
                         else "UNKNOWN"
                     )
                     audit.update(provider_details(agent, output))
+                else:
+                    # A successful retry supersedes the earlier failure summary;
+                    # provider_requests still keeps every attempt.
+                    for key in (
+                        "provider_status",
+                        "provider_failure",
+                        "provider_http_codes",
+                    ):
+                        audit.pop(key, None)
                 try:
                     proposal = validate_proposal(output, tools, prefetched=prefetch)
                     audit["attempts"].append(
