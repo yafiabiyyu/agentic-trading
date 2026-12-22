@@ -81,7 +81,12 @@ def collect_snapshot(
     database_path: Path | None = None,
     include_account: bool = False,
 ) -> Snapshot:
+    account_state = reader.account() if include_account else None
     cutoff_ms = reader.client.fetch_time()
+    cutoff = datetime.fromtimestamp(cutoff_ms / 1000, UTC)
+    if account_state is not None:
+        # Server time sampled after the last account response bounds its availability.
+        account_state = {**account_state, "observed_at": cutoff.isoformat()}
     frames = {}
     for timeframe, interval in INTERVALS.items():
         since = (cutoff_ms // interval - CLOSED_CANDLES) * interval
@@ -111,10 +116,6 @@ def collect_snapshot(
         rows_by_time.update({row[0]: row for row in fetched})
         rows = [rows_by_time[t] for t in sorted(rows_by_time)]
         frames[timeframe] = closed_frame(rows, timeframe, cutoff_ms)
-    account_state = reader.account() if include_account else None
-    if account_state is not None:
-        account_state = {**account_state, "observed_at": datetime.now(UTC).isoformat()}
-    cutoff = datetime.fromtimestamp(cutoff_ms / 1000, UTC)
     quote = getattr(reader, "last_quote", None)
     return Snapshot(
         symbol=reader.symbol,
@@ -123,4 +124,5 @@ def collect_snapshot(
         frames=frames,
         account_state=account_state,
         market_context=quote,
+        instrument=getattr(reader, "rules", None),
     )

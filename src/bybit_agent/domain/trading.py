@@ -78,6 +78,7 @@ class Instrument(Model):
     max_leverage: Decimal = Field(ge=1)
     min_leverage: Decimal = Field(ge=1)
     leverage_step: Decimal = Field(gt=0)
+    funding_hours: int = Field(default=1, ge=1, le=24)
     tiers: list[tuple[Decimal, Decimal]] = Field(min_length=1)
 
 
@@ -100,6 +101,11 @@ class Account(Model):
     positions: int = Field(ge=0)
     orders: int = Field(ge=0)
     daily_blocked: bool
+    daily_remaining: Decimal | None = Field(default=None, ge=0)
+    im_rate: Decimal = Field(default=Decimal(0), ge=0)
+    mm_rate: Decimal = Field(default=Decimal(0), ge=0)
+    collateral_ok: bool = True
+    outstanding_margin: Decimal = Field(default=Decimal(0), ge=0)
 
 
 class Verdict(Model):
@@ -125,3 +131,5 @@ class Verdict(Model):
     effective_leverage: Decimal = Decimal(0)
     exchange_leverage: Decimal = Decimal(0)
     estimated_margin: Decimal = Decimal(0)
+    funding_reserve: Decimal = Decimal(0)
+    stress_loss: Decimal = Decimal(0)

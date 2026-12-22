@@ -4,6 +4,7 @@ import json
 import sqlite3
 from datetime import UTC, datetime
 
+from bybit_agent.storage.control import entry_block, update_pending
 from bybit_agent.storage.database import database
 from bybit_agent.storage.operations import encode
 
@@ -23,6 +24,8 @@ def reserve(path, item):
     item["version"] = 1
     item["state"] = "PREPARING"
     with database(path) as con:
+        if entry_block(con):
+            raise Conflict("Entry interlock changed")
         try:
             con.execute(
                 "INSERT INTO execution_intents VALUES(?,?,?,?,?,?)",
@@ -56,9 +59,21 @@ def transition(path, item, state, **changes):
             (state, updated["version"], encode(updated), item["id"], item["version"]),
         ).rowcount:
             raise Conflict("Concurrent reconciliation")
+        if state == "CLOSED":
+            update_pending(con, item["id"], True)
         event(con, updated, changes)
     item.update(updated)
     return updated
+
+
+def stored_fills(path, item):
+    with database(path) as con:
+        return [
+            json.loads(row[0])
+            for row in con.execute(
+                "SELECT payload FROM executions WHERE intent_id=?", (item["id"],)
+            )
+        ]
 
 
 def merge_fills(path, item, fills):
@@ -66,8 +81,18 @@ def merge_fills(path, item, fills):
         for f in fills:
             if not f.get("execId"):
                 raise ValueError("Missing execution ID")
+            prior = con.execute(
+                "SELECT intent_id,payload FROM executions WHERE id=?", (f["execId"],)
+            ).fetchone()
+            if prior:
+                old = json.loads(prior[1])
+                if prior[0] != item["id"] or any(
+                    f.get(k) != value for k, value in old.items()
+                ):
+                    raise ValueError("Conflicting execution ID")
+                continue
             con.execute(
-                "INSERT OR IGNORE INTO executions VALUES(?,?,?)",
+                "INSERT INTO executions VALUES(?,?,?)",
                 (f["execId"], item["id"], encode(f)),
             )
         return [

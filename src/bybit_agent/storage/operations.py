@@ -93,6 +93,7 @@ def history(path, symbol=None, limit=10):
             "mode",
             "experiment",
             "selected_at",
+            "execution_status",
             "stage",
             "error_type",
             "error_code",
@@ -169,17 +170,23 @@ def recover(path, now=None):
 
 
 def daily_limit(path, now, equity, fraction, *, record=True):
+    return daily_remaining(path, now, equity, fraction, record=record) <= 0
+
+
+def daily_remaining(path, now, equity, fraction, *, record=True):
+    """First observed UTC equity is the baseline. Never unlatch on recovery."""
     day = now.astimezone(UTC).date().isoformat()
     with database(path) as con:
         row = con.execute(
             "SELECT equity,blocked FROM daily_limits WHERE day=?", (day,)
         ).fetchone()
         base = Decimal(row[0]) if row else equity
-        blocked = bool(row and row[1]) or equity <= base * (1 - Decimal(str(fraction)))
-        if record and equity > 0:
+        remaining = equity - base * (1 - Decimal(str(fraction)))
+        blocked = bool(row and row[1]) or remaining <= 0 or equity <= 0
+        if record:
             con.execute(
                 """INSERT INTO daily_limits VALUES(?,?,?) ON CONFLICT(day)
                 DO UPDATE SET blocked=MAX(blocked,excluded.blocked)""",
                 (day, str(base), int(blocked)),
             )
-    return blocked
+    return Decimal(0) if blocked else remaining

@@ -33,6 +33,7 @@ def instrument(market, client):
         max_leverage=info["leverageFilter"]["maxLeverage"],
         min_leverage=info["leverageFilter"]["minLeverage"],
         leverage_step=info["leverageFilter"]["leverageStep"],
+        funding_hours=max(1, int(info.get("fundingInterval") or 60) // 60),
         tiers=sorted(tiers),
     )
 

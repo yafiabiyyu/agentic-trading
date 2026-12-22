@@ -13,7 +13,7 @@ from bybit_agent.domain.models import Candle, Snapshot
 @contextmanager
 def database(path: Path):
     path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with closing(sqlite3.connect(path, timeout=15)) as connection, connection:
         connection.execute("BEGIN IMMEDIATE")
         version = connection.execute("PRAGMA user_version").fetchone()[0]
@@ -105,6 +105,12 @@ def _upsert_candles(connection, exchange, symbol, timeframe, candles, observed_a
 def save_snapshot(path: Path, snapshot: Snapshot) -> str:
     from bybit_agent.market.snapshots import INTERVALS
 
+    if snapshot.account_state and (
+        not snapshot.account_state.get("observed_at")
+        or datetime.fromisoformat(snapshot.account_state["observed_at"])
+        > snapshot.cutoff
+    ):
+        raise ValueError("Snapshot contains future or undated account")
     if (
         snapshot.market_context
         and snapshot.market_context.observed_at > snapshot.cutoff
@@ -148,7 +154,15 @@ def load_snapshot(path: Path, snapshot_id: str) -> Snapshot:
     payload = json.loads(row[0])
     if payload.get("schema_version", 1) not in (2, 3):
         raise ValueError("Legacy snapshot requires recollection before tool use")
-    return Snapshot.model_validate(payload)
+    if hashlib.sha256(row[0].encode()).hexdigest() != snapshot_id:
+        raise ValueError("Snapshot checksum mismatch")
+    snap = Snapshot.model_validate(payload)
+    if snap.account_state and (
+        not snap.account_state.get("observed_at")
+        or datetime.fromisoformat(snap.account_state["observed_at"]) > snap.cutoff
+    ):
+        raise ValueError("Recollect snapshot with account observed before cutoff")
+    return snap
 
 
 def load_candles(
