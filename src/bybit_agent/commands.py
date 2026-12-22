@@ -41,6 +41,11 @@ def parse_args():
             "experiment-report",
             "Inspect a registered experiment, optionally refresh public data",
         ),
+        ("backup", "Create a verified local SQLite backup"),
+        ("health", "Inspect local heartbeat, incidents and position"),
+        ("control", "Set persistent local operating mode"),
+        ("audit-ledger", "Compare closed intent to Demo account transactions"),
+        ("watchdog", "Watch local health, optionally resume abandoned intents"),
         ("recover", "Mark interrupted analysis runs"),
         ("scan", "Rank liquid USDT perpetual candidates without LLM"),
         ("watch", "Scan and stream multiple USDT perpetual pairs without orders"),
@@ -53,6 +58,11 @@ def parse_args():
         parser = actions.add_parser(name, help=help_text)
         parser.add_argument("--config", type=Path)
         if name not in (
+            "backup",
+            "health",
+            "control",
+            "watchdog",
+            "audit-ledger",
             "recover",
             "scan",
             "watch",
@@ -62,6 +72,20 @@ def parse_args():
             "experiment-report",
         ):
             parser.add_argument("--symbol")
+        if name == "health":
+            parser.add_argument(
+                "--prometheus",
+                action="store_true",
+                help="Print numeric metrics in Prometheus text format",
+            )
+        if name == "backup":
+            parser.add_argument("--to", type=Path, required=True)
+        if name == "control":
+            from bybit_agent.storage.control import MODES
+
+            parser.add_argument("--mode", choices=MODES, required=True)
+        if name == "audit-ledger":
+            parser.add_argument("--intent-id", required=True)
         if name.startswith("experiment-"):
             parser.add_argument("--name", required=True)
         if name == "experiment-init":
@@ -69,6 +93,9 @@ def parse_args():
             for param in ("holdout-days", "forward-days", "min-trades"):
                 parser.add_argument("--" + param, type=int, required=True)
             parser.add_argument("--previous-model")
+            parser.add_argument("--trials", type=int, default=1)
+            parser.add_argument("--min-effect-bps", type=float, default=0)
+            parser.add_argument("--horizon-minutes", type=int, default=60)
         if name == "experiment-report":
             parser.add_argument(
                 "--refresh",
@@ -157,7 +184,7 @@ def parse_args():
                 action="store_true",
                 help="Preview --scan ranking with Demo account reads only",
             )
-        if name in ("run-demo", "reconcile"):
+        if name in ("run-demo", "reconcile", "watchdog", "control"):
             parser.add_argument(
                 "--confirm-demo",
                 action="store_true",
@@ -263,6 +290,48 @@ def preview(settings, args):
 def dispatch(settings, args):
     path = settings.storage.database_path
     cmd = args.command
+    if cmd == "backup":
+        from bybit_agent.storage.backup import backup
+
+        return backup(path, args.to)
+    if cmd == "health":
+        from bybit_agent.storage.control import health
+
+        result = health(settings)
+        if args.prometheus:
+            from bybit_agent.storage.control import prometheus
+
+            print(prometheus(result), flush=True)
+            if result["status"] != "HEALTHY":
+                raise SystemExit(2)
+            return None
+        if result["status"] != "HEALTHY":
+            emit(result)
+            raise SystemExit(2)
+        return result
+    if cmd == "control":
+        from bybit_agent.storage.control import set_mode
+
+        if (
+            args.mode in ("CLOSE_ONLY", "EMERGENCY", "RUNNING")
+            and not args.confirm_demo
+        ):
+            raise ValueError("CLOSE_ONLY, EMERGENCY or RUNNING requires --confirm-demo")
+        if not path.is_file():
+            raise ValueError("Journal does not exist")
+        return set_mode(path, args.mode)
+    if cmd == "watchdog":
+        from bybit_agent.execution.watchdog import watchdog
+
+        return watchdog(settings, args.confirm_demo, emit)
+    if cmd == "audit-ledger":
+        from bybit_agent.execution.audit import audit_closed
+
+        result = audit_closed(settings, args.intent_id)
+        if result["status"] != "MATCHED":
+            emit(result)
+            raise SystemExit(2)
+        return result
     if cmd == "size":
         return preview(settings, args)
     if cmd == "reflect":
@@ -281,6 +350,9 @@ def dispatch(settings, args):
                 forward_days=args.forward_days,
                 min_trades=args.min_trades,
                 previous_model=args.previous_model,
+                trials=args.trials,
+                min_effect_bps=args.min_effect_bps,
+                horizon_minutes=args.horizon_minutes,
             ),
         )
     if cmd == "experiment-report":
@@ -334,21 +406,45 @@ def dispatch(settings, args):
 
         item = active(path)
         if not item:
-            return {"state": "IDLE"}
+            account, _ = DemoReader(settings).account_quote()
+            return {
+                "state": "UNTRACKED_EXPOSURE"
+                if account.positions or account.orders
+                else "IDLE",
+                "positions": account.positions,
+                "orders": account.orders,
+            }
         scoped = for_symbol(settings, item["symbol"])
         if args.confirm_demo:
-            result = resume(scoped, DemoBroker(scoped, confirmed=True), emit)
+            result = resume(
+                scoped,
+                DemoBroker(
+                    scoped,
+                    confirmed=True,
+                    recovery=item if item.get("market") else None,
+                ),
+                emit,
+            )
             if result["state"] == "RECOVERY_REQUIRED":
                 emit(result)
                 raise SystemExit(1)
             return result
-        reader = DemoReader(scoped)
+        reader = DemoReader(scoped, recovery=item if item.get("market") else None)
         order = reader.order("bae" + item["id"])
         position = reader.position()
         return {
             **summary(item),
             "exchange_status": order["orderStatus"] if order else "UNKNOWN",
             "position_size": position["size"],
+            "protection_verified": bool(
+                Decimal(position["size"]) > 0
+                and position["side"] == item["side"]
+                and Decimal(position.get("stopLoss") or 0)
+                == Decimal(item["risk"]["stop"])
+                and Decimal(position.get("takeProfit") or 0)
+                == Decimal(item["risk"]["target"])
+                and reader.protection("bae" + item["id"], position)
+            ),
             "stop": position["stopLoss"],
             "target": position["takeProfit"],
         }
@@ -369,7 +465,12 @@ def dispatch(settings, args):
         )
         # A rejected alternative must not turn a successful selection into a CLI error.
         outcome = [e for e in events if e.get("symbol") == "*"] or events
-        if any(e.get("status") in ("FAILED", "BLOCKED") for e in outcome):
+        if any(
+            e.get("status") in ("FAILED", "BLOCKED", "RECOVERY_REQUIRED")
+            or e.get("execution", {}).get("state")
+            in ("REJECTED", "CANCELLED", "EXPIRED", "RECOVERY_REQUIRED", "UNKNOWN")
+            for e in outcome
+        ):
             raise SystemExit(1)
         return None
     raise ValueError("Unsupported command")

@@ -1,5 +1,6 @@
 import asyncio
 import json
+import sqlite3
 
 import ccxt
 from pydantic import ValidationError
@@ -23,7 +24,17 @@ def main():
             ),
         )
         if args.command not in ("snapshot", "diagnose", "analyze-once"):
-            output = dispatch(settings, args)
+            if (
+                args.command in ("run-demo", "reconcile")
+                and args.confirm_demo
+                and settings.execution.demo_enabled
+            ):
+                from bybit_agent.storage.control import exclusive_writer
+
+                with exclusive_writer(settings):
+                    output = dispatch(settings, args)
+            else:
+                output = dispatch(settings, args)
             if output is not None:
                 emit(output)
             return
@@ -100,7 +111,7 @@ def main():
     except KeyboardInterrupt:
         result = {"status": "STOPPED", "reason": "CTRL_C", "command": args.command}
         if (args.command == "run-demo" and not args.dry_run) or (
-            args.command == "reconcile" and args.confirm_demo
+            args.command in ("reconcile", "watchdog") and args.confirm_demo
         ):
             result["hint"] = (
                 "Pemantauan berhenti. Ctrl+C tidak menutup posisi atau membatalkan "
@@ -127,7 +138,7 @@ def main():
             )
         )
         raise SystemExit(1) from None
-    except (KeyError, RuntimeError, ArithmeticError) as exc:
+    except (KeyError, RuntimeError, ArithmeticError, OSError, sqlite3.Error) as exc:
         emit({"error": type(exc).__name__})
         raise SystemExit(1) from None
     except ValueError as exc:

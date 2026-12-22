@@ -20,6 +20,7 @@ from bybit_agent.execution.monitor import monitor, resume, summary
 from bybit_agent.market.snapshots import collect_snapshot
 from bybit_agent.market.universe import scan
 from bybit_agent.opportunities import Candidate, choose
+from bybit_agent.storage.control import alert, beat, entry_blocked
 from bybit_agent.storage.database import save_snapshot
 from bybit_agent.storage.intents import active
 from bybit_agent.storage.operations import claim, finish_event, recover
@@ -87,6 +88,16 @@ async def candle_snapshot(settings, event, reader):
     if snap.frames["15m"].candles[-1].timestamp_ms + PERIOD != event["close_ms"]:
         event["status"] = "MISSED"
         return None
+    if event.get("mode") in {"demo", "preview"} and hasattr(snap, "cutoff"):
+        if (
+            snap.cutoff.timestamp() - event["close_ms"] / 1000
+            > settings.execution.max_signal_age_seconds
+        ):
+            event.update(status="BLOCKED", reasons=["STALE_EVENT"])
+            return None
+        event["entry_deadline_ms"] = (
+            event["close_ms"] + settings.execution.max_signal_age_seconds * 1000
+        )
     event["stage"] = "save_snapshot"
     return await asyncio.to_thread(save_snapshot, path, snap)
 
@@ -174,12 +185,23 @@ async def analyze_shortlist(
 
 
 def execute(settings, decision, markets, event, confirmed, emit):
+    if cutoff := event.get("entry_deadline_ms"):
+        from datetime import UTC, datetime
+
+        deadline = datetime.fromtimestamp(cutoff / 1000, UTC)
+        if datetime.now(UTC) >= deadline:
+            event["execution"] = {"state": "REJECTED", "reasons": ["STALE_EVENT"]}
+            return
+        decision = decision.model_copy(
+            update={"valid_until": min(deadline, decision.valid_until)}
+        )
     event["stage"] = "entry"
     venue = DemoBroker(settings, confirmed=confirmed, markets_from=markets)
     intent = submit_entry(settings, venue, decision)
     emit(summary(intent))
     event["stage"] = "monitor"
     event["execution"] = monitor(settings, venue, intent, emit)
+    event["execution_status"] = event["execution"]["state"]
 
 
 def ranked_cycle(
@@ -229,8 +251,12 @@ def ranked_cycle(
         emit({"opportunity_ranking": dict(batch)})
         if winner and not preview:
             batch["stage"] = "close_check"
-            if markets.fetch_time() // PERIOD * PERIOD != close_ms:
+            batch["entry_deadline_ms"] = winner.event.get("entry_deadline_ms")
+            now = markets.fetch_time()
+            if now // PERIOD * PERIOD != close_ms:
                 batch["execution"] = {"state": "REJECTED", "reasons": ["CANDLE_ROLLED"]}
+            elif now - close_ms > settings.execution.max_signal_age_seconds * 1000:
+                batch["execution"] = {"state": "REJECTED", "reasons": ["STALE_EVENT"]}
             else:
                 execute(
                     winner.settings,
@@ -241,6 +267,9 @@ def ranked_cycle(
                     emit,
                 )
             winner.event["execution"] = batch["execution"]
+            winner.event["execution_status"] = batch["execution_status"] = batch[
+                "execution"
+            ]["state"]
             finish_event(path, "entry", winner.decision.symbol, close_ms, winner.event)
     return [item.event for item in items] + [batch]
 
@@ -269,7 +298,19 @@ def cycle(
         current = active(path)
         if current:
             scoped = for_symbol(settings, current["symbol"])
-            return [resume(scoped, DemoBroker(scoped, confirmed=confirmed), emit)]
+            return [
+                resume(
+                    scoped,
+                    DemoBroker(
+                        scoped,
+                        confirmed=confirmed,
+                        recovery=current if current.get("market") else None,
+                    ),
+                    emit,
+                )
+            ]
+        if block := entry_blocked(path):
+            return [{"status": "BLOCKED", "reasons": [block]}]
     validate_llm_settings(settings)
     markets = BybitReader(settings).client if scanner else None
     if scanner and (demo or preview_ranking):
@@ -346,6 +387,13 @@ def schedule(
     failures = 0
     while True:
         try:
+            if demo:
+                beat(
+                    path,
+                    "controller",
+                    state="CHECKING",
+                    ttl=settings.execution.max_signal_age_seconds + 60,
+                )
             if demo and active(path):
                 # Resume monitoring even when LLM or public clock is unavailable.
                 events = cycle(settings, 0, demo=True, confirmed=confirmed, emit=emit)
@@ -366,16 +414,21 @@ def schedule(
                         continue
                 if now < close_ms + buffer:
                     time.sleep((close_ms + buffer - now) / 1000)
-                events = cycle(
-                    settings,
-                    close_ms,
-                    scanner=scanner,
-                    demo=demo,
-                    preview_ranking=preview_ranking,
-                    confirmed=confirmed,
-                    experiment=experiment,
-                    emit=emit,
-                )
+                if (
+                    demo or experiment
+                ) and now - close_ms > settings.execution.max_signal_age_seconds * 1000:
+                    events = [{"status": "BLOCKED", "reasons": ["STALE_EVENT"]}]
+                else:
+                    events = cycle(
+                        settings,
+                        close_ms,
+                        scanner=scanner,
+                        demo=demo,
+                        preview_ranking=preview_ranking,
+                        confirmed=confirmed,
+                        experiment=experiment,
+                        emit=emit,
+                    )
             emit({"events": events})
             if any(e.get("retry_blocked") for e in events):
                 raise ValueError("Bybit read blocked. Check access before restarting")
@@ -408,9 +461,21 @@ def schedule(
                 )
                 continue
             now = client.fetch_time()
-            time.sleep(((now // PERIOD + 1) * PERIOD + buffer - now) / 1000)
+            delay = ((now // PERIOD + 1) * PERIOD + buffer - now) / 1000
+            if demo:
+                beat(
+                    path,
+                    "controller",
+                    state="WAITING_FOR_CLOSE",
+                    ttl=delay + settings.execution.max_heartbeat_age_seconds,
+                )
+            time.sleep(delay)
         except BybitReadLimit as exc:
             # Clock, scanner and paper refresh are outside the per-symbol claim.
+            if demo and active(path) and continuous and not exc.blocked:
+                emit(alert(path, "RECOVERY_READ_LIMIT"))
+                time.sleep(max(5, exc.retry_after))
+                continue
             if demo and active(path):
                 emit(exc.details())
                 raise ValueError(
@@ -421,9 +486,17 @@ def schedule(
             emit({"status": "DEFERRED", **exc.details()})
             time.sleep(max(PERIOD / 1000, exc.retry_after))
         except ValueError:
+            if demo and continuous and active(path):
+                emit(alert(path, "RECOVERY_RESTART"))
+                time.sleep(5)
+                continue
             raise
         except Exception as exc:  # noqa: BLE001 - bounded retry at the process boundary
             failures += 1
+            if demo and continuous and active(path):
+                emit(alert(path, "SUPERVISOR_FAILED", detail=type(exc).__name__))
+                time.sleep(5)
+                continue
             if not continuous or failures >= 3:
                 raise ValueError(
                     "Scheduler interrupted: " + type(exc).__name__
