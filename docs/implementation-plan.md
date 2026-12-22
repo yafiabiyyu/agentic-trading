@@ -4,6 +4,10 @@ Panduan menjalankan tahap 1–4 tersedia di [operasi Demo](operasi-demo.md).
 Tes lokal mencakup simulasi exchange. Verifikasi tulis aktual pada akun Demo
 dan pengamatan forward jangka panjang masih diperlukan untuk penerimaan operasional.
 
+Implementasi tahap 5 tersedia melalui [panduan eksperimen](eksperimen-forward.md).
+Lihat [status verifikasi](../NEXT_STEPS.md) untuk membedakan hasil simulasi,
+pengujian provider, dan bukti dari akun Demo.
+
 ## 1. Fondasi dan data read-only
 
 Buat pyproject/uv.lock dengan uv, kontrak Pydantic v2, konfigurasi BaseSettings

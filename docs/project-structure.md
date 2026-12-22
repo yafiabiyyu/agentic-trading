@@ -1,90 +1,40 @@
-# Struktur project
+# Struktur project MVP
 
-Fondasi tahap 1 sudah dibuat: pyproject/uv.lock, config.py, cli.py,
-domain/models.py, exchange/bybit_ccxt.py, market/snapshots.py dan
-storage/database.py beserta tes. `agent/tools.py` juga sudah tersedia dengan
-kontrak Pydantic dan lima callable read-only; storage sekarang mencakup migrasi,
-cache candle, snapshot immutable dan jurnal ringkasan keputusan. Integrasi Agno
-tersedia di agent/factory.py, agent/schemas.py, agent/facts.py, agent/analysis.py dan prompt entry_v3.md.
-Untuk modul operasional yang sudah tersedia, lihat [navigasi kode](code-navigation.md)
-dan [panduan operasi](operasi-demo.md).
-
-> **CATATAN:** Pohon di bawah adalah rancangan awal tahap 1, BUKAN struktur kode
-> saat ini. Banyak entri (mis. `orchestrator.py`, `domain/events.py`,
-> `risk/validation.py`) belum ada; struktur aktual terimplementasi ada di
-> `src/bybit_agent/` dan terpetakan di `docs/code-navigation.md` serta `CLAUDE.md`.
+Entrypoint berada di `src/bybit_agent/cli.py`. Lihat [navigasi fungsi](code-navigation.md)
+untuk mengikuti satu perintah dari parser sampai hasil, dan [panduan agent](panduan-agent.md)
+untuk menjalankannya.
 
 ```text
 trading-agent/
-├── README.md
-├── .gitignore
+├── pyproject.toml, uv.lock, .python-version
+├── configs/demo.example.toml
 ├── .env.example
-├── .python-version               # Python 3.12
-├── pyproject.toml                # metadata, dependencies, dev group
-├── uv.lock                       # lockfile yang di-commit
-├── docs/
-│   ├── architecture.md
-│   ├── project-structure.md
-│   └── implementation-plan.md
-├── configs/
-│   └── demo.example.toml
 ├── src/bybit_agent/
-│   ├── __init__.py
-│   ├── cli.py                    # run-demo, analyze-once, reconcile, report
-│   ├── config.py                 # pydantic-settings BaseSettings
-│   ├── orchestrator.py           # event loop, locks, budgets, lifecycle
-│   ├── domain/
-│   │   ├── models.py             # Pydantic v2 BaseModel, Decimal
-│   │   └── events.py             # typed events dan state transitions
-│   ├── exchange/
-│   │   ├── port.py               # interface exchange untuk fake/demo adapter
-│   │   ├── bybit_ccxt.py         # routing demo, mapping native/unified
-│   │   └── reconciliation.py     # positions/orders/fills, startup recovery
-│   ├── market/
-│   │   ├── snapshots.py          # closed candles, cutoff, timestamps
-│   │   └── indicators.py         # pure pandas-ta calculations, warm-up
+│   ├── cli.py, commands.py, config.py, diagnostics.py
+│   ├── scheduler.py, watch.py, opportunities.py
+│   ├── domain/        models.py, trading.py
+│   ├── market/        snapshots.py, universe.py
+│   ├── exchange/      bybit_ccxt.py, demo.py, port.py, public_stream.py
 │   ├── agent/
-│   │   ├── factory.py            # Agno agent dan provider configuration
-│   │   ├── analysis.py           # bounded run, evidence validation, audit
-│   │   ├── facts.py              # perbandingan close terhadap EMA20 dan EMA200
-│   │   ├── review.py             # validasi ulang tesis posisi
-│   │   ├── tools.py              # callable tools dan kontrak Pydantic output
-│   │   ├── schemas.py            # EntryDecision / PositionReview
-│   │   └── prompts/
-│   │       ├── entry_v1.md
-│   │       ├── entry_v2.md
-│   │       ├── entry_v3.md       # prompt entry aktif
-│   │       ├── review_v1.md
-│   │       └── review_v2.md      # prompt review aktif
-│   ├── risk/
-│   │   ├── validation.py         # policy verdict dan reason codes
-│   │   └── sizing.py             # contract sizing, fee/slippage budget
-│   ├── execution/
-│   │   ├── engine.py             # durable intents, idempotency, retries
-│   │   └── protection.py         # stop/target verification, emergency close
-│   ├── storage/
-│   │   ├── database.py           # SQLite transactions dan migrations
-│   │   ├── repositories.py
-│   │   └── migrations/
-│   └── evaluation/
-│       ├── metrics.py            # deterministic trade/portfolio metrics
-│       ├── replay.py             # cutoff-bound tools dan fill assumptions
-│       └── reflection.py         # agent review, versioned proposals
-├── tests/
-│   ├── unit/                     # risk math, schemas, candles, metrics
-│   ├── integration/              # SQLite + fake exchange/LLM scenarios
-│   └── demo/                     # opt-in authenticated demo contract tests
-└── data/                         # ignored runtime DB/snapshots/reports
+│   │   ├── factory.py, tools.py, facts.py, schemas.py
+│   │   ├── analysis.py, ranking.py, review.py, probe.py
+│   │   ├── comparison.py, reflection.py
+│   │   └── prompts/   entry_v3, entry_scan_v2, ranking_v1, review_v3, reflection_v1
+│   ├── risk/          calculator.py, engine.py
+│   ├── execution/     engine.py, monitor.py
+│   ├── storage/       database.py, operations.py, intents.py
+│   └── evaluation/    simulator.py, replay.py, quality.py, experiment.py, forward.py
+├── tests/             unit dan integration
+├── data/              jurnal SQLite lokal
+└── docs/              dokumentasi dan prosedur operasi
 ```
 
-Dependency plan: agno, ccxt, pandas, pandas-ta, pydantic, pydantic-settings,
-SQLAlchemy/Alembic untuk SQLite dan migration, SDK provider LLM terpilih;
-pytest/pytest-asyncio untuk development. CLI awal dapat memakai argparse.
-`pyproject.toml` dan `uv.lock` sudah memuat Agno serta SDK OpenAI untuk
-OmniRoute/OpenAI-compatible chat endpoints.
-SQLite tahap 1 memakai sqlite3 bawaan dengan migrasi versi eksplisit.
-Tidak memerlukan Redis, Celery, vector DB, frontend, atau
-multi-agent framework tambahan untuk MVP.
+`market` membekukan data dan menghitung indikator. `agent` membaca snapshot
+melalui tools dan memvalidasi respons model. `opportunities` menyaring rencana
+sebelum ranking. Hanya `execution` memakai broker Demo setelah pemeriksaan risiko.
+`storage` mencatat snapshot, keputusan, eksperimen, intent, fill dan sampel.
+`evaluation` memisahkan simulasi dari hasil aktual Demo. Jalur refleksi dan
+pembanding tidak menerbitkan keputusan entry.
 
 ## Package management dan konfigurasi
 

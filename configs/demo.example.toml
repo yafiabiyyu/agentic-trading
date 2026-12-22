@@ -12,7 +12,8 @@ trigger_timeframe = "15m"
 context_timeframes = ["1h", "4h"]
 timeout_seconds = 60
 max_tool_calls = 8
-max_output_tokens = 2500
+max_output_tokens = 5000
+max_review_output_tokens = 4096
 plan_ttl_seconds = 90
 max_quote_age_seconds = 5
 max_entry_deviation_fraction = 0.0015
@@ -32,11 +33,17 @@ initial_equity = 1000
 wait_minutes = 60
 funding_bps_per_8h = 0
 
+[pricing]
+# Opsional, gunakan tarif aktual provider dalam USD per satu juta token.
+# input_usd_per_million = 0
+# output_usd_per_million = 0
+
 [schedule]
 close_buffer_seconds = 5
 candidates = 3
 exclude_bases = ["BTC", "ETH", "SOL"]
 analysis_concurrency = 3
+prefetch_evidence = true
 ranking_timeout_seconds = 20
 rescan_seconds = 300
 display_seconds = 5

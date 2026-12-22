@@ -2,7 +2,7 @@
 
 Agent pengambil keputusan trading read-only untuk Bybit Demo Trading (USDT linear
 perpetual). Snapshot 15m/1h/4h dari 500 candle closed dibekukan ke SQLite, lalu
-satu kali analisis Agno memaksa tool calling (5 tools read-only ber-evidence ID),
+satu kali analisis Agno memaksa tool calling (tools read-only dengan evidence ID),
 memvalidasi `EntryDecision` (LONG/SHORT/WAIT), memberi maksimal satu kesempatan
 koreksi, dan hanya mempublikasikan keputusan yang valid. Eksekusi Demo Cross
 terpisah dari agent. Baca `docs/operasi-demo.md` untuk alur operasional. Project
@@ -36,6 +36,8 @@ uv run bybit-agent diagnose --config configs/demo.example.toml  # smoke manual, 
 | Storage/migrasi | `src/bybit_agent/storage/database.py` |
 | Streaming/WS publik | `src/bybit_agent/exchange/public_stream.py` + `watch.py` |
 | Ranking antar-kandidat | `opportunities.py` + `agent/ranking.py` + `scheduler.ranked_cycle` |
+| Holdout dan forward | `evaluation/experiment.py` + `evaluation/forward.py` |
+| Refleksi dan metrik Demo | `evaluation/quality.py` + `agent/reflection.py` |
 | Klaim event/journal/siklus | `src/bybit_agent/scheduler.py` + `storage/operations.py` |
 | Sanitasi error | `src/bybit_agent/diagnostics.py` |
 | Riwayat siklus | `storage/operations.history` |
@@ -50,8 +52,8 @@ uv run bybit-agent diagnose --config configs/demo.example.toml  # smoke manual, 
   jangan aktifkan sandbox.
 - Snapshot hanya candle closed; 500 candle untuk warm-up EMA200; jangan mengubah
   `CLOSED_CANDLES`/`INTERVALS` tanpa ikut memperbarui literal di config/tools/runner.
-- `Snapshot.schema_version=3`, DB `user_version=4`. Snapshot schema 1 ditolak tools.
-  Migrasi bertahap 0→2→3→4 menjaga payload historis.
+- `Snapshot.schema_version=3`, DB `user_version=5`. Snapshot schema 1 ditolak tools.
+  Migrasi bertahap 0→2→3→4→5 menjaga payload historis.
 - `finish_analysis_run` hanya valid untuk run berstatus RUNNING; keputusan hanya
   dipublikasikan saat SUCCEEDED; run gagal tidak boleh menulis `decisions`.
 - Evidence ID harus ada di sesi tool; maksimal 1 koreksi dan hanya untuk
@@ -71,7 +73,7 @@ uv run bybit-agent diagnose --config configs/demo.example.toml  # smoke manual, 
   `api-demo.bybit.com`.
 - Klaim `(kind, symbol, close_ms)` at-most-once dibagikan antar `watch --analyze`,
   `schedule`, dan `run-demo` (event duplikat ditandai DUPLICATE).
-- `history` wajib `user_version=4` dan membuka SQLite read-only.
+- `history` mendukung `user_version=4` dan `user_version=5` dan membuka SQLite read-only.
 - Jangan pernah me-retry order ambigu: status UNKNOWN → `reconcile`, bukan submit ulang.
 
 ## Aturan kerja

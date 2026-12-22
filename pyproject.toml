@@ -1,7 +1,7 @@
 [project]
 name = "bybit-demo-agent"
 version = "0.1.0"
-description = "Read-only foundation for a Bybit Demo trading agent"
+description = "Bybit Demo trading agent with market scanning, risk controls and forward evaluation"
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "ccxt>=4.5,<5",

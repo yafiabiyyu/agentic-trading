@@ -17,9 +17,9 @@ akun/margin wajib diverifikasi saat startup; kegagalan verifikasi memblokir entr
 Spot, hedge mode, posisi simultan, scalping, pyramiding, partial exit, dan perubahan
 stop/target oleh agent berada di luar MVP. Stop dan target awal tetap aktif.
 
-Python 3.12 dipilih karena persyaratan pandas-ta yang saat ini ditampilkan di PyPI.
-Versi dependency harus dikunci setelah uji kompatibilitas di Windows; dokumen ini
-belum menetapkan kombinasi versi yang telah diuji.
+Runtime memakai Python 3.12. Versi dependensi yang diuji di Windows tercatat
+di [uv.lock](../uv.lock). Prosedur operasional dan tahapan penerimaan
+tersedia di [panduan eksperimen](eksperimen-forward.md).
 
 Package manager wajib uv dengan pyproject.toml dan uv.lock. Kontrak data dan
 output agent memakai Pydantic v2; konfigurasi runtime memakai pydantic-settings

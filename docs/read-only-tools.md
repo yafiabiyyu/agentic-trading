@@ -33,11 +33,12 @@ request dan mencatat `observed_at` tersendiri. `collected_at` menandai akhir
 pengumpulan. Ini bukan snapshot atomik seluruh exchange. Tanpa `--account`,
 tool akun mengembalikan status `not_collected`; tidak menganggap akun kosong.
 
-## Lima tools
+## Lima tool dasar dan konteks pasar opsional
 
 | Callable | Argumen | Isi data |
 |---|---|---|
 | get_trend_context | Tidak ada | Tren, measurements dan ema_checks untuk 15m, 1h, 4h |
+| get_market_context | Tanpa argumen, jika tersedia | Bid, ask, mark, funding dan timestamp hasil pembacaan ketika preflight atau review |
 | get_candles | timeframe 15m/1h/4h; limit 1–100, default 50 | OHLCV closed, urut lama ke baru |
 | get_indicators | timeframe 15m/1h/4h | Nilai indikator, parameters, source_candles |
 | get_account_state | Tidak ada | status dan state akun yang dibekukan |
@@ -60,7 +61,7 @@ tools = SnapshotTools(Path("data/demo.sqlite3"), "<snapshot_id dari CLI>")
 print(tools.get_trend_context())
 print(tools.get_candles(timeframe="15m", limit=5))
 print(tools.get_account_state())
-schemas = tool_output_schemas()  # JSON Schema output tiap tool
+schemas = tool_output_schemas(include_market=True)  # JSON Schema output tiap tool
 
 # Saat integrasi Agno tahap berikutnya:
 # agent = Agent(..., tools=tools.as_agno_tools())
@@ -80,5 +81,6 @@ Waktu `available_at` wajib sadar timezone dan tidak mendahului pengumpulan
 snapshot sumber. Writer agent menetapkannya pada waktu
 hasil benar-benar tersedia; jangan memakai waktu candle sebagai waktu keputusan.
 `analyze-once` mengisi jurnal setelah validasi sukses. SQLite schema saat ini
-`user_version=4` (payload snapshot tetap schema v3); tabel `events` ditambahkan
-untuk riwayat siklus. Riwayat kosong adalah hasil valid.
+`user_version=5` dengan payload snapshot schema v3. Tabel `events` menyimpan
+riwayat siklus. Migrasi dari versi 4 menambahkan `experiments`, `experiment_results`,
+`position_samples` dan `reflections`. Riwayat kosong adalah hasil valid.

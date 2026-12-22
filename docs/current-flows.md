@@ -1,7 +1,8 @@
 # Alur analisis dan operasi
 
-Dokumen ini membahas tiga command awal untuk analisis. [Panduan operasi](operasi-demo.md)
-menjelaskan scanner, jadwal, evaluasi, risiko, eksekusi cross dan rekonsiliasi Demo.
+Dokumen ini merinci tiga command awal untuk analisis. [Panduan agent](panduan-agent.md)
+memuat alur scan, ranking, eksekusi dan diagnostik terbaru. [Panduan operasi](operasi-demo.md)
+menjelaskan jadwal, evaluasi, risiko, eksekusi Cross dan rekonsiliasi Demo.
 
 ## Diagram Archify per 17 Desember 2026
 
@@ -94,7 +95,7 @@ menerima observasi yang setidaknya sama baru; snapshot sebelumnya tidak diubah.
 Cache bukan sumber replay historis karena dapat menerima koreksi kemudian.
 
 Migrasi database: versi 0 membuat snapshots; versi 2 menambahkan candle/decisions
-dan backfill candle snapshot lama; versi 3 menambahkan analysis_runs. Versi 4 menambahkan tabel untuk jadwal, risiko, evaluasi dan intent. Payload
+dan backfill candle snapshot lama; versi 3 menambahkan analysis_runs. Versi 4 menambahkan tabel untuk jadwal, risiko, evaluasi dan intent. Versi 5 menambahkan eksperimen, hasil model pembanding, refleksi dan sampel posisi. Payload
 snapshot berversi terpisah: schema 2/3 dapat dibaca tools, schema 1 perlu recollection.
 
 Sumber: [database dan transaksi](../src/bybit_agent/storage/database.py).
@@ -108,6 +109,7 @@ Isi sesi tidak berubah ketika cache atau jurnal kemudian diperbarui.
 | Tool | Batas input | Hasil |
 |---|---|---|
 | get_trend_context | Tanpa argumen | Tren, measurements dan ema_checks setiap timeframe |
+| get_market_context | Tanpa argumen, jika tersedia | Bid, ask, mark, funding dan timestamp hasil pembacaan ketika preflight atau review |
 | get_candles | TF 15m/1h/4h; limit 1–100 | Closed OHLCV, oldest first |
 | get_indicators | TF 15m/1h/4h | Nilai indikator, parameter dan jumlah source candle |
 | get_account_state | Tanpa argumen | available/not_collected dan ringkasan akun |
@@ -129,6 +131,10 @@ atau tanpa ketiga timeframe. Penolakan awal terjadi sebelum analysis_runs dibuat
 Setelah lolos, aplikasi membuat run ID, bind tools, lalu menyimpan status RUNNING.
 
 Agno memakai EvidenceFirstChat/OpenAILike melalui Chat Completions OmniRoute.
+Pada `run-demo --scan`, aplikasi secara default menyiapkan bukti tren, 20 candle
+15m, indikator 15m dan konteks harga serta funding sebelum memanggil model melalui `entry_scan_v2`.
+Validasi bukti dan angka tetap berlaku. Penjelasan tool calling berikut berlaku
+pada jalur analisis manual, atau saat prefetch scan dinonaktifkan.
 Adapter meminta tool use wajib sampai konteks tren, candle 15m dan indikator 15m
 tersedia, serta menunda response_format selama fase itu. Model boleh memakai
 tools opsional dalam sisa budget. Endpoint/model yang mengabaikan tool calling
@@ -160,7 +166,7 @@ harga/action secara deterministik dan tidak mengubah error menjadi WAIT.
 
 Seluruh run dan koreksi berbagi timeout default 60 detik dan expiry 90 detik sejak
 cutoff. Maksimal 8 successful tool calls pada sesi; framework juga membatasi tool
-calls. Batas output default 2500 token berlaku per request model.
+calls. Batas output default 5000 token berlaku per request analisis dan 4096 untuk review.
 
 | Kondisi | Hasil |
 |---|---|
@@ -186,5 +192,5 @@ raw input Pydantic atau raw error provider; Agno telemetry dimatikan.
 Audit baru menjumlahkan token yang dilaporkan oleh setiap attempt dan mencatat
 durasi request serta error tool. Gunakan `evaluate` dan `report` untuk
 [simulasi, perbandingan dengan EMA200 dan metrik per versi](operasi-demo.md).
-Identitas upstream di balik route, biaya uang LLM, walk-forward dan refleksi
-otomatis masih di luar laporan.
+Lihat [eksperimen forward](eksperimen-forward.md) untuk biaya LLM, pembanding EMA200,
+perbandingan model sebelumnya dan refleksi opsional.

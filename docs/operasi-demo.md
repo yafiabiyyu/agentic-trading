@@ -1,5 +1,8 @@
 # Operasi Bybit Cross, simulasi dan evaluasi
 
+Untuk uji terjadwal dengan parameter yang dibekukan, baca
+[panduan eksperimen dan refleksi](eksperimen-forward.md).
+
 Semua perintah dijalankan dari root project. Tambahkan `--config configs/demo.example.toml`
 bila ingin menggunakan file contoh. Tanpa flag itu, Settings memakai default, environment
 dan `.env`. Pair default di kode adalah BTC, sedangkan contoh TOML memilih ZEC.
@@ -56,7 +59,8 @@ Parameter awal eksperimen meliputi risiko 0,25% per posisi, eksposur nominal 50%
 ekuitas, minimum reward/risk neto 1,2, spread 10 bps, fee 6 bps per sisi dan
 slippage 3 bps per sisi. Sesuaikan asumsi biaya dengan akun. Batas rugi 1%
 diukur dari ekuitas pertama yang tercatat pada hari UTC oleh jalur Demo. Pelanggaran
-yang teramati saat cek entry mengunci entry berikutnya sampai hari UTC baru.
+yang teramati saat cek entry atau pembacaan ekuitas posisi terproteksi
+mengunci entry berikutnya sampai hari UTC baru.
 Perpindahan saldo eksternal dapat memengaruhi angka ini. Gunakan akun Demo khusus.
 
 ## Streaming beberapa pair
@@ -82,9 +86,13 @@ kuota provider OpenAI Like. **Banyak pair yang dipantau tetap terpisah dari
 batas satu posisi Demo.** Eksekusi hanya ada di jalur Demo dengan konfirmasi.
 
 1. [Scanner](../src/bybit_agent/market/universe.py) menyaring perpetual linear USDT
-   aktif berdasarkan turnover, rentang 24 jam dan spread. Urutan utama memakai
-   turnover. Pair yang lolos bisa kurang dari nilai `--top`. Daftar ini mencakup
-   seluruh jenis aset yang memenuhi filter kontrak tersebut.
+   aktif berdasarkan turnover, rentang 24 jam dan spread. Kandidat diurutkan
+   menurut jumlah peringkat ketiganya dengan bobot sama. Turnover serta rentang
+   lebih besar dan spread lebih kecil mendapat peringkat lebih baik. Saat seri,
+   spread terkecil lalu nama simbol menentukan urutan. Jumlah kandidat bisa
+   kurang dari `--top`. Default `exclude_bases = ["BTC", "ETH", "SOL"]` berlaku
+   untuk seluruh scan otomatis. Isi `[]` untuk menyertakan semua aset dasar.
+   Pilihan manual dengan `--symbol` tetap tersedia.
 2. [Pemantau](../src/bybit_agent/watch.py) memakai tiga kandidat secara default.
    Gunakan `--top 1` sampai `--top 10`. Bagian `[schedule]` di
    [TOML](../configs/demo.example.toml) mengatur `candidates`,
@@ -120,6 +128,45 @@ Opsi `--isolated` memisahkan lingkungan Python. Path database tetap mengikuti
 konfigurasi. Untuk memperbarui lingkungan utama setelah proses lama berhenti,
 jalankan `uv sync --locked`.
 
+## Opportunity Ranking di run-demo
+
+Uji alur lengkap dengan akses baca akun Bybit Demo dan model yang dikonfigurasi.
+
+```powershell
+uv run --locked bybit-agent run-demo --scan --top 3 --dry-run
+uv run --locked bybit-agent history --limit 10
+```
+
+1. Scanner menentukan daftar kandidat. Setiap pair melewati preflight Cross
+   dan One-Way, lalu bot mengambil snapshot dari candle 15m terakhir yang sudah
+   ditutup serta konteks 1h dan 4h. Akses REST bergiliran. Analisis model
+   dapat berjalan bersamaan hingga `schedule.analysis_concurrency` (default 3).
+2. Agent menilai tiap kandidat. Hanya rencana LONG atau SHORT yang valid, masih
+   berlaku, dan lolos pemeriksaan harga, sizing dan risiko yang bisa dipilih.
+   Periksa `stage`, `error_code` dan `reasons` per pair jika hasil kelompok
+   menunjukkan `NO_ELIGIBLE_CANDIDATES`. Kegagalan analisis dibedakan dari WAIT.
+3. Jika hanya satu rencana lolos, hasilnya `ONLY_ELIGIBLE_CANDIDATE`. Jika ada
+   beberapa, [ranker](../src/bybit_agent/agent/ranking.py) membandingkan tren,
+   momentum, jarak stop dan target terhadap ATR, reward/risk neto, biaya,
+   deviasi harga, spread serta likuiditas. Model mengurutkan semua simbol
+   dan memilih SELECT atau WAIT. Output tidak valid atau melewati batas waktu
+   `schedule.ranking_timeout_seconds` menghentikan entry.
+4. `--dry-run` memakai kuota model dan menyimpan snapshot, keputusan dan event
+   `preview` serta `ranking_preview` di SQLite. Mode ini tidak membuat order,
+   mengubah leverage, memperbarui batas harian atau memakai jatah eksekusi candle.
+   `SELECTED` hanya menunjukkan pilihan. Periksa `execution.state` untuk eksekusi.
+
+Jika eksekusi Demo diaktifkan, perintah berikut **dapat membuka posisi Demo**.
+
+```powershell
+uv run --locked bybit-agent run-demo --scan --top 3 --confirm-demo --continuous
+```
+
+Bot memeriksa ulang penutupan candle, harga, akun dan risiko sebelum entry.
+Maksimal satu pair dipilih per penutupan 15m. Jika pilihan ditolak atau kedaluwarsa,
+bot tidak beralih ke peringkat kedua. Proses yang dimulai ulang pada penutupan yang
+sama dapat menghasilkan `DUPLICATE`.
+
 ## Memeriksa riwayat siklus
 
 ```powershell
@@ -136,7 +183,19 @@ Event baru yang gagal mencatat `stage` dan `error_type`. Validasi data dapat
 menampilkan nama skema, field dan jenis kesalahan. Kegagalan Agno yang sudah
 memiliki jurnal mencantumkan `run_id` dan `error_code`. Misalnya,
 `PROVIDER_RUN_INCOMPLETE` berarti model tidak menyelesaikan analisis meski
-harga pasar mungkin tetap diperbarui. Event lama tetap memiliki detail aslinya.
+harga pasar mungkin tetap diperbarui. Jika tersedia, `provider_http_codes` dan
+`provider_failure` menunjukkan jenis kegagalan seperti `RATE_LIMIT`,
+`GATEWAY_TIMEOUT` atau `CONNECTION`. `ANALYSIS_TIMEOUT` berarti waktu analisis
+lokal habis. `analysis_seconds` dan `provider_request_count` membantu membedakan
+respons pertama yang lambat dari beberapa panggilan model. Uji rute secara
+terpisah dengan `uv run --locked bybit-agent diagnose --llm`.
+Event lama tetap memiliki detail aslinya.
+
+Untuk `InvalidNonce` saat GET privat, pembaca menyinkronkan selisih waktu klien
+CCXT ke server Bybit lalu menandatangani ulang permintaan baca paling banyak
+sekali dalam anggaran retry. `clock_resyncs` mencatat sinkronisasi yang terjadi.
+Jam sistem dan jendela waktu penerimaan tidak diubah. Jika berulang, periksa
+sinkronisasi jam Windows, latensi dan [aturan timestamp Bybit](https://bybit-exchange.github.io/docs/v5/guide).
 
 Saat GET menerima HTTP 429 atau kode Bybit 10006, pembaca dapat mencoba kembali
 maksimal dua kali dengan jeda satu dan dua detik. Bot memperhitungkan jeda dari
@@ -159,8 +218,8 @@ uv run bybit-agent recover
 ```
 
 - `scan` membaca ticker publik untuk perpetual USDT aktif. Filter awal memakai turnover
-  24 jam minimal 10 juta USDT, rentang high/low minimal 1% dan batas spread. Urutan
-  memakai turnover, lalu rentang dan nama. Default tiga kandidat, maksimum sepuluh.
+  24 jam minimal 10 juta USDT, rentang high/low minimal 1% dan batas spread.
+  Default tiga kandidat, maksimum sepuluh.
   Tidak ada panggilan LLM sampai perintah analisis dijalankan.
 - `schedule` memproses penutupan 15m terakhir. Buffer default 5 detik. Flag
   `--continuous` menjalankan loop di terminal hingga dihentikan. Setiap pasangan

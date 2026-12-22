@@ -7,11 +7,19 @@ Peta Archify lama menggambarkan tiga perintah awal. Lihat [panduan operasi](oper
 |---|---|
 | size | commands.preview → market.universe.instrument → risk.engine.size → risk.calculator.calculate |
 | scan | market.universe.scan → rank |
+| diagnose --llm | cli.main → agent.probe.probe_llm → Agno Agent.arun |
+| run-demo --scan | scheduler.schedule → cycle → ranked_cycle → analyze_shortlist → opportunities.choose → execute |
+| Analisis scan | analyze_shortlist → candle_snapshot → analyze_candle → analyze_snapshot(prefetch=True) |
+| Ranking proposal | opportunities.choose → screen → check_entry → rank_opportunities bila beberapa kandidat lolos |
 | watch | watch.watch → refresh → market.universe.scan → Watchlist.select, lalu exchange.public_stream.stream → consume → Watchlist.update |
 | watch --analyze | watch.analyze_closes → scheduler.entry_event → analyze_candle → collect_snapshot → analyze_snapshot |
 | history | storage.operations.history membuka SQLite dengan mode baca |
 | schedule, run-demo | scheduler.schedule → cycle → entry_event → analyze_candle → collect_snapshot → analyze_snapshot |
 | evaluate, report | evaluation.replay.replay → evaluation.simulator.simulate → risk.engine.assess, kemudian report |
+| experiment-init | evaluation.experiment.register → fingerprint → SQLite experiments |
+| run-demo --experiment | scheduler.schedule → phase → validate_cycle → cycle → ranked_cycle |
+| experiment-report | evaluation.forward.experiment_report → period_data → paired_replay → assessment |
+| reflect | evaluation.quality.post_trade → trade_facts → agent.reflection.reflect bila diminta |
 | preflight | execution.engine.preflight → exchange.demo.DemoReader.account_quote |
 | Demo | execution.engine.submit_entry → exchange.demo.DemoBroker → execution.monitor.monitor → reconcile |
 | Review posisi | agent.review.review_position → agent.factory.build_agent(review=True) → PositionReview |

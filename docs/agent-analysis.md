@@ -23,19 +23,50 @@ gunakan `openai` dengan `LLM_BASE_URL` kosong.
 Endpoint remote menggunakan HTTPS; HTTP diterima untuk localhost/loopback.
 URL tidak boleh memuat credential, query, atau fragment.
 
-Model/rute harus mendukung function/tool calling. Default menggunakan JSON mode
+Analisis manual memerlukan dukungan function/tool calling. Review posisi
+menerima bukti yang sudah disiapkan aplikasi.
+Default menggunakan JSON mode
 dan validasi Pydantic lokal. Set `LLM_STRUCTURED_OUTPUTS=true` jika route/model
 mendukung native JSON Schema beserta tool calling. Tidak ada fallback otomatis
 ke provider lain di aplikasi; kemampuan fallback gateway mengikuti konfigurasimu.
+
+## Parameter model
+
+Mulai dengan satu pengaturan di `.env`, misalnya `LLM_TEMPERATURE=0.2`.
+Restart proses agar perubahan terbaca. Jalankan `uv run --locked bybit-agent diagnose --llm`
+untuk memeriksa rute tanpa akses Bybit. Field `generation` menunjukkan parameter
+yang diminta aplikasi. Provider dapat mengabaikan atau menolak opsi tertentu.
+
+| Variabel | Fungsi dan batas aplikasi |
+|---|---|
+| `LLM_TEMPERATURE` | Variasi respons, 0 sampai 2. Nilai rendah cenderung lebih konsisten. |
+| `LLM_TOP_P` | Membatasi pilihan token berdasarkan probabilitas kumulatif, lebih dari 0 hingga 1. Uji terpisah dari temperature. |
+| `LLM_FREQUENCY_PENALTY` | Penalti berdasarkan frekuensi token, −2 sampai 2. |
+| `LLM_PRESENCE_PENALTY` | Penalti untuk token yang sudah pernah muncul, −2 sampai 2. |
+| `LLM_SEED` | Bilangan bulat jika provider mendukung. Hasil dapat tetap berbeda. |
+| `LLM_REASONING_EFFORT` | Pilihan sesuai model, misalnya `low`, `medium`, atau `high`. Beberapa kombinasi dengan sampling bisa ditolak. |
+
+Nilai kosong atau variabel yang tidak diisi diabaikan. Nilai nol yang valid tetap
+dikirim. Pengaturan berlaku untuk analisis, ranking, review, refleksi, model
+pembanding dan probe. Eksperimen mengunci parameter ini saat didaftarkan.
+Perubahan memerlukan nama eksperimen baru. Lihat [referensi Chat Completions](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create)
+untuk perilaku API OpenAI. Dukungan model di balik OmniRoute dapat berbeda.
 
 ## Menjalankan
 
 ```powershell
 uv sync --locked
+uv run bybit-agent diagnose --llm
 uv run bybit-agent analyze-once --config configs/demo.example.toml
 # Opsional: sertakan snapshot kondisi akun Demo sebagai tool data untuk LLM.
 uv run bybit-agent analyze-once --config configs/demo.example.toml --account
 ```
+
+`diagnose --llm` menguji respons JSON kecil lewat Agno tanpa menghubungi Bybit
+atau menulis jurnal. Perintah ini memakai kuota model. Bandingkan
+`duration_seconds` dengan batas analisis dan pemeringkatan. Hasil `SUCCEEDED`
+hanya memastikan rute menjawab permintaan kecil saat itu. Analisis penuh juga
+memerlukan bukti, validasi dan waktu yang cukup.
 
 Tanpa `--account`, hanya data pasar yang dikumpulkan; tool akun mengembalikan
 `not_collected`. Dengan flag tersebut, ringkasan kondisi akun dapat terkirim ke
@@ -55,7 +86,25 @@ Jika jam Bybit sedikit lebih maju saat pengumpulan selesai, aplikasi menunggu
 maksimal dua detik sebelum mencatat waktu lokal. Jika waktu lokal masih tertinggal,
 pengumpulan berhenti dan aplikasi meminta pemeriksaan sinkronisasi jam.
 
-## Flow dan validasi
+## Analisis kandidat run-demo --scan
+
+Dengan `schedule.prefetch_evidence = true` (default), Python menjalankan empat tool
+wajib pada snapshot yang sama sebelum menghubungi model. Hasilnya mencakup
+konteks tren 15m/1h/4h, 20 candle tertutup terakhir pada 15m dan indikator 15m
+dari 500 candle. Tool keempat membawa bid, ask, mark, funding dan waktu observasi yang dibekukan saat preflight. [Prompt scan](../src/bybit_agent/agent/prompts/entry_scan_v2.md)
+meminta keputusan dalam satu respons. Tidak ada tool tambahan, riwayat atau
+data akun dalam permintaan tersebut. Agent tetap memutuskan LONG, SHORT atau WAIT
+dan harus mengutip ID bukti tren serta menyalin enam perbandingan EMA yang tepat.
+Koreksi dan batas waktu sama dengan analisis manual. Untuk memakai alur tool
+calling manual pada kandidat, atur `TRADING_SCHEDULE__PREFETCH_EVIDENCE=false`.
+
+Jika gateway secara eksplisit menolak parameter `response_format` dengan HTTP 400
+saat mode JSON biasa, adapter mencoba sekali lagi tanpa parameter itu dalam
+batas waktu yang sama. Validasi Pydantic tetap wajib. Mode native JSON Schema
+tidak diturunkan. Koneksi terputus, timeout dan HTTP 5xx tidak memicu retry ini.
+Lihat [alur pemeringkatan](operasi-demo.md#opportunity-ranking-di-run-demo).
+
+## Flow dan validasi analisis manual
 
 1. Validasi konfigurasi LLM sebelum request exchange/model.
 2. Bekukan candle, indikator, tren dan akun opsional dalam snapshot SQLite.
@@ -87,8 +136,15 @@ adalah usulan analisis, belum lolos sizing/risk engine atau kelayakan eksekusi.
 
 ## Validasi angka
 
+Review posisi memakai empat bukti snapshot yang disiapkan aplikasi, tesis awal,
+kuantitas, SL/TP dan maksimal tiga review terakhir. Batas respons per request
+review adalah `analysis.max_review_output_tokens` dengan default 4096.
+Satu koreksi berbagi timeout dan expiry awal. Penolakan review tidak menghentikan
+polling proteksi. Setelah posisi ditutup, [refleksi](eksperimen-forward.md)
+dapat dijalankan terpisah.
+
 [entry_v3](../src/bybit_agent/agent/prompts/entry_v3.md) dan
-[review_v2](../src/bybit_agent/agent/prompts/review_v2.md) meminta objek
+[review_v3](../src/bybit_agent/agent/prompts/review_v3.md) meminta objek
 `ema_checks` dan ID bukti dari `get_trend_context()`. [facts.py](../src/bybit_agent/agent/facts.py)
 membandingkan close terakhir setiap timeframe dengan EMA20 dan EMA200 pada
 timeframe tersebut sebelum pembulatan. Setiap nilai wajib cocok persis dengan
@@ -108,7 +164,7 @@ keliru, tidak ada keputusan maupun order. Review yang gagal tidak dapat memicu
 CLOSE dari agent. Proteksi dan batas waktu posisi tetap dikelola engine.
 Pemeriksaan ini tidak menilai seluruh interpretasi kualitatif atau profitabilitas.
 
-Default batas waktu 60 detik, 8 tool calls, max output tokens 2500, dan expiry
+Default batas waktu 60 detik, 8 tool calls, max output tokens 5000, dan expiry
 90 detik sejak cutoff snapshot. Runtime memakai timeout async dan menolak hasil
 yang expired. Jika data/provider lambat, periksa batas ini berdasarkan observasi;
 tidak ada retry jaringan otomatis. Satu koreksi schema/bukti/EMA diizinkan dalam
