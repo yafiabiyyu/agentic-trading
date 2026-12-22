@@ -34,12 +34,14 @@ def for_symbol(settings, symbol):
 
 
 @contextmanager
-def entry_event(settings, close_ms, mode, *, kind="entry"):
+def entry_event(settings, close_ms, mode, *, kind="entry", experiment=None):
     """Keep the same durable symbol/close claim across polling and streaming."""
     path = settings.storage.database_path
     symbol = settings.exchange.symbol
     event = {"symbol": symbol, "close_ms": close_ms, "mode": mode}
-    if not claim(path, kind, symbol, close_ms):
+    if experiment:
+        event["experiment"] = experiment
+    if not claim(path, kind, symbol, close_ms, initial=event):
         yield {**event, "status": "DUPLICATE"}
         return
     event.update(status="FAILED", stage="market")
@@ -52,6 +54,7 @@ def entry_event(settings, close_ms, mode, *, kind="entry"):
         event.update(status="FAILED", **error_details(exc))
         if isinstance(exc, AnalysisError) and exc.error_code:
             event["error_code"] = exc.error_code
+            event.update(exc.provider_details)
             if exc.run_id:
                 event["run_id"] = exc.run_id
         if mode == "demo" and active(path):
@@ -62,12 +65,25 @@ def entry_event(settings, close_ms, mode, *, kind="entry"):
         finish_event(path, kind, symbol, close_ms, event)
 
 
+def record_read_counts(event, reader):
+    for key in ("read_retries", "clock_resyncs"):
+        if count := getattr(reader.client, key, 0):
+            event[key] = count
+
+
+def check_preflight(settings, reader, event, *, record):
+    event["stage"] = "preflight"
+    try:
+        return preflight(settings, reader, record=record)
+    finally:
+        record_read_counts(event, reader)
+
+
 async def candle_snapshot(settings, event, reader):
     path = settings.storage.database_path
     event["stage"] = "snapshot"
     snap = await asyncio.to_thread(collect_snapshot, reader, path)
-    if reader.client.read_retries:
-        event["read_retries"] = reader.client.read_retries
+    record_read_counts(event, reader)
     if snap.frames["15m"].candles[-1].timestamp_ms + PERIOD != event["close_ms"]:
         event["status"] = "MISSED"
         return None
@@ -75,7 +91,9 @@ async def candle_snapshot(settings, event, reader):
     return await asyncio.to_thread(save_snapshot, path, snap)
 
 
-async def analyze_candle(settings, event, *, reader=None, markets_from=None, sid=None):
+async def analyze_candle(
+    settings, event, *, reader=None, markets_from=None, sid=None, prefetch=False
+):
     """Keep all REST I/O off the WebSocket loop. Only closed bars reach Agno."""
     if sid is None:
         if reader is None:
@@ -85,7 +103,7 @@ async def analyze_candle(settings, event, *, reader=None, markets_from=None, sid
         if sid is None:
             return None
     event["stage"] = "analysis"
-    out = await analyze_snapshot(settings, sid)
+    out = await analyze_snapshot(settings, sid, prefetch=prefetch)
     event["stage"] = "decision"
     decision = Decision.model_validate(out["decision"])
     if decision.symbol != settings.exchange.symbol or decision.snapshot_id != sid:
@@ -96,7 +114,9 @@ async def analyze_candle(settings, event, *, reader=None, markets_from=None, sid
     return decision
 
 
-async def analyze_shortlist(settings, close_ms, rows, markets, preview):
+async def analyze_shortlist(
+    settings, close_ms, rows, markets, preview, experiment=None
+):
     # Serialize exchange requests but overlap independent LLM calls within the plan TTL.
     reads = asyncio.Lock()
     workers = asyncio.Semaphore(settings.schedule.analysis_concurrency)
@@ -110,6 +130,7 @@ async def analyze_shortlist(settings, close_ms, rows, markets, preview):
                 close_ms,
                 "preview" if preview else "demo",
                 kind="preview" if preview else "entry",
+                experiment=experiment,
             ) as event:
                 item = Candidate(scoped, row, event)
                 if event["status"] == "DUPLICATE":
@@ -122,9 +143,12 @@ async def analyze_shortlist(settings, close_ms, rows, markets, preview):
                         item.reader = await asyncio.to_thread(
                             DemoReader, scoped, markets_from=markets
                         )
-                        event["stage"] = "preflight"
                         check = await asyncio.to_thread(
-                            preflight, scoped, item.reader, record=not preview
+                            check_preflight,
+                            scoped,
+                            item.reader,
+                            event,
+                            record=not preview,
                         )
                         if not check["ready"]:
                             event.update(status="BLOCKED", reasons=check["reasons"])
@@ -134,7 +158,12 @@ async def analyze_shortlist(settings, close_ms, rows, markets, preview):
                         pause.set()
                         raise
                 if sid is not None:
-                    item.decision = await analyze_candle(scoped, event, sid=sid)
+                    item.decision = await analyze_candle(
+                        scoped,
+                        event,
+                        sid=sid,
+                        prefetch=settings.schedule.prefetch_evidence,
+                    )
             return item
 
     # Keep the shared loggers disabled until every overlapping analysis has finished.
@@ -153,19 +182,26 @@ def execute(settings, decision, markets, event, confirmed, emit):
     event["execution"] = monitor(settings, venue, intent, emit)
 
 
-def ranked_cycle(settings, close_ms, rows, markets, *, preview, confirmed, emit):
+def ranked_cycle(
+    settings, close_ms, rows, markets, *, preview, confirmed, emit, experiment=None
+):
     path = settings.storage.database_path
     mode = "preview" if preview else "demo"
     kind = "ranking_preview" if preview else "ranking"
     items = []
     # A second scan of the same close must not submit a different pair after a restart.
-    with entry_event(for_symbol(settings, "*"), close_ms, mode, kind=kind) as batch:
+    with entry_event(
+        for_symbol(settings, "*"), close_ms, mode, kind=kind, experiment=experiment
+    ) as batch:
         if batch["status"] == "DUPLICATE":
             return [batch]
+        if rows is None:
+            batch["stage"] = "scan"
+            rows = scan(settings, markets)
         batch.update(stage="shortlist", candidates=[row["symbol"] for row in rows])
         emit({"shortlist": batch["candidates"], "mode": mode})
         items = asyncio.run(
-            analyze_shortlist(settings, close_ms, rows, markets, preview)
+            analyze_shortlist(settings, close_ms, rows, markets, preview, experiment)
         )
         batch["stage"] = "risk"
         try:
@@ -179,6 +215,8 @@ def ranked_cycle(settings, close_ms, rows, markets, *, preview, confirmed, emit)
         finally:
             for item in items:
                 if item.event["status"] != "DUPLICATE":
+                    if item.reader is not None:
+                        record_read_counts(item.event, item.reader)
                     finish_event(
                         path,
                         "preview" if preview else "entry",
@@ -195,7 +233,12 @@ def ranked_cycle(settings, close_ms, rows, markets, *, preview, confirmed, emit)
                 batch["execution"] = {"state": "REJECTED", "reasons": ["CANDLE_ROLLED"]}
             else:
                 execute(
-                    winner.settings, winner.decision, markets, batch, confirmed, emit
+                    winner.settings,
+                    winner.decision,
+                    winner.reader.client,
+                    batch,
+                    confirmed,
+                    emit,
                 )
             winner.event["execution"] = batch["execution"]
             finish_event(path, "entry", winner.decision.symbol, close_ms, winner.event)
@@ -211,6 +254,7 @@ def cycle(
     confirmed=False,
     emit=print,
     preview_ranking=False,
+    experiment=None,
 ):
     path = settings.storage.database_path
     if preview_ranking and (demo or confirmed or not scanner):
@@ -228,17 +272,18 @@ def cycle(
             return [resume(scoped, DemoBroker(scoped, confirmed=confirmed), emit)]
     validate_llm_settings(settings)
     markets = BybitReader(settings).client if scanner else None
-    rows = scan(settings, markets) if scanner else []
     if scanner and (demo or preview_ranking):
         return ranked_cycle(
             settings,
             close_ms,
-            rows,
+            None,
             markets,
             preview=preview_ranking,
             confirmed=confirmed,
             emit=emit,
+            experiment=experiment,
         )
+    rows = scan(settings, markets) if scanner else []
     symbols = [c["symbol"] for c in rows] if scanner else [settings.exchange.symbol]
     results = []
     for symbol in symbols:
@@ -250,8 +295,7 @@ def cycle(
             reader = None
             if demo:
                 reader = DemoReader(scoped, markets_from=markets)
-                event["stage"] = "preflight"
-                check = preflight(scoped, reader, record=True)
+                check = check_preflight(scoped, reader, event, record=True)
                 if not check["ready"]:
                     event.update(status="BLOCKED", reasons=check["reasons"])
                     continue
@@ -278,6 +322,7 @@ def schedule(
     continuous=False,
     paper=False,
     preview_ranking=False,
+    experiment=None,
     emit=print,
 ):
     if demo and not (settings.execution.demo_enabled and confirmed):
@@ -285,6 +330,15 @@ def schedule(
     path = settings.storage.database_path
     if preview_ranking and (demo or confirmed or not scanner):
         raise ValueError("Ranking preview requires read-only scanning")
+    if experiment:
+        from bybit_agent.evaluation.experiment import load, phase, validate_cycle
+
+        if not scanner or not (demo or preview_ranking):
+            raise ValueError("Experiments require run-demo --scan")
+        manifest = load(settings, experiment)
+        # A mismatched mode must never reach a write-capable resume path.
+        if manifest["mode"] != ("preview" if preview_ranking else "demo"):
+            raise ValueError("Experiment mode mismatch")
     if not preview_ranking:
         recover(path)
     client = BybitReader(settings).client
@@ -298,6 +352,18 @@ def schedule(
             else:
                 now = client.fetch_time()
                 close_ms = now // PERIOD * PERIOD
+                if experiment:
+                    window = phase(manifest, close_ms)
+                    if window == "FINISHED":
+                        emit({"status": "FINISHED", "experiment": experiment})
+                        return []
+                    validate_cycle(settings, manifest, preview_ranking)
+                    if window == "PENDING":
+                        emit({"status": "PENDING", "start_ms": manifest["start_ms"]})
+                        if not continuous:
+                            return []
+                        time.sleep((manifest["start_ms"] - now + buffer) / 1000)
+                        continue
                 if now < close_ms + buffer:
                     time.sleep((close_ms + buffer - now) / 1000)
                 events = cycle(
@@ -307,6 +373,7 @@ def schedule(
                     demo=demo,
                     preview_ranking=preview_ranking,
                     confirmed=confirmed,
+                    experiment=experiment,
                     emit=emit,
                 )
             emit({"events": events})

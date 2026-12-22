@@ -5,9 +5,11 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 
 from bybit_agent.agent.review import review_position
+from bybit_agent.exchange.demo import DemoReader
 from bybit_agent.execution.engine import reconcile
+from bybit_agent.storage.database import database
 from bybit_agent.storage.intents import active
-from bybit_agent.storage.operations import claim, finish_event
+from bybit_agent.storage.operations import claim, daily_limit, finish_event
 
 TERMINAL = {"IDLE", "CLOSED", "CANCELLED", "REJECTED", "EXPIRED"}
 
@@ -42,6 +44,25 @@ def summary(item):
     return public
 
 
+def sample_equity(settings, markets, ident):
+    """Use a separate HTTP client so wallet latency never delays protective checks."""
+    path = settings.storage.database_path
+    reader = DemoReader(settings, markets_from=markets)
+    equity, observed = reader.equity_sample()
+    if (
+        not -1
+        <= (datetime.now(UTC) - observed).total_seconds()
+        <= settings.analysis.max_quote_age_seconds
+    ):
+        raise ValueError("Stale wallet sample")
+    with database(path) as con:
+        con.execute(
+            "INSERT OR IGNORE INTO position_samples(intent_id,at,equity) VALUES(?,?,?)",
+            (ident, observed.isoformat(), str(equity)),
+        )
+    return daily_limit(path, observed, equity, settings.risk.daily_loss_equity_fraction)
+
+
 def monitor(settings, venue, item, emit):
     path = settings.storage.database_path
     if item["state"] in TERMINAL:
@@ -51,7 +72,9 @@ def monitor(settings, venue, item, emit):
     review_ms = None
     failures = 0
     last = None
-    with ThreadPoolExecutor(max_workers=1) as pool:
+    sampling = None
+    next_sample = 0
+    with ThreadPoolExecutor(max_workers=2) as pool:
         while True:
             reason = None
             if pending and pending.done():
@@ -85,11 +108,38 @@ def monitor(settings, venue, item, emit):
             if state != last:
                 emit(summary(item))
                 last = state
-            if state in TERMINAL:
-                return summary(item)
             failures = failures + 1 if state == "RECOVERY_REQUIRED" else 0
-            if failures >= 3:
+            if state in TERMINAL or failures >= 3:
+                if pending:
+                    finish_event(
+                        path,
+                        "review",
+                        item["symbol"],
+                        review_ms,
+                        {"status": "SUPERSEDED"},
+                    )
                 return summary(item)
+            if sampling and sampling.done():
+                try:
+                    if sampling.result():
+                        emit({"intent": ident, "status": "DAILY_LOSS_LIMIT"})
+                except Exception as exc:  # noqa: BLE001 - keep protection polling active
+                    emit(
+                        {
+                            "intent": ident,
+                            "status": "SAMPLE_FAILED",
+                            "error_type": type(exc).__name__,
+                        }
+                    )
+                sampling = None
+            if (
+                state == "PROTECTED"
+                and not sampling
+                and hasattr(venue, "equity_sample")
+                and time.monotonic() >= next_sample
+            ):
+                next_sample = time.monotonic() + 30
+                sampling = pool.submit(sample_equity, settings, venue.client, ident)
             if state == "PROTECTED" and not pending:
                 now = time.time()
                 close_ms = int(now // 900) * 900000

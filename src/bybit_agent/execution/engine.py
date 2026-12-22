@@ -120,6 +120,7 @@ def submit_entry(settings, venue, decision: Decision):
             now + timedelta(seconds=settings.execution.protection_deadline_seconds)
         ).isoformat(),
         risk=verdict.model_dump(mode="json"),
+        quote=quote.model_dump(mode="json"),
     )
     if not assess(settings, decision, venue.rules, account, quote, utcnow()).allowed:
         return transition(path, item, "EXPIRED")
@@ -144,12 +145,35 @@ def ledger(item, entries, exits, funding):
         return sum(Decimal(f["execQty"]) * Decimal(f["execPrice"]) * size for f in rows)
 
     qty = sum(Decimal(f["execQty"]) for f in entries)
+    if qty <= 0 or qty != sum(Decimal(f["execQty"]) for f in exits):
+        raise ValueError("Unbalanced fill quantities")
+    if any(
+        f.get("feeCurrency") not in (None, "", "USDT")
+        for f in entries + exits + funding
+    ):
+        raise ValueError("Unsupported fee currency")
     gross = side * (value(exits) - value(entries))
     fees = sum(Decimal(f["execFee"]) for f in entries + exits)
-    funding_cost = sum(Decimal(f["execFee"]) for f in funding)
+    funding_cost = sum((Decimal(f["execFee"]) for f in funding), Decimal(0))
     net = gross - fees - funding_cost
     risk = item["risk"]
     initial = Decimal(risk["initial_risk"]) * qty / Decimal(risk["quantity"])
+    entry = value(entries) / (qty * size)
+    exit_price = value(exits) / (qty * size)
+    reference = item.get("quote", {}).get("ask" if side == 1 else "bid")
+    reason = item.get("close_reason") or exits[-1].get("stopOrderType")
+    trigger = {"StopLoss": "stop", "TakeProfit": "target"}.get(reason)
+    start_ms = min(int(f["execTime"]) for f in entries)
+    end_ms = max(int(f["execTime"]) for f in exits)
+    if (
+        end_ms < start_ms
+        or not all(
+            x.is_finite()
+            for x in (gross, fees, funding_cost, net, entry, exit_price, initial)
+        )
+        or min(initial, entry, exit_price) <= 0
+    ):
+        raise ValueError("Invalid execution ledger")
     return {
         "quantity": str(qty),
         "gross": str(gross),
@@ -157,9 +181,24 @@ def ledger(item, entries, exits, funding):
         "funding": str(funding_cost),
         "net": str(net),
         "net_r": str(net / initial),
-        "exit_reason": item.get("close_reason") or exits[-1].get("stopOrderType"),
-        "entry_vwap": str(value(entries) / (qty * size)),
-        "exit_vwap": str(value(exits) / (qty * size)),
+        "exit_reason": reason,
+        "initial_risk": str(initial),
+        "entry_vwap": str(entry),
+        "exit_vwap": str(exit_price),
+        "entry_slippage_bps": str(side * (entry / Decimal(reference) - 1) * 10000)
+        if reference
+        else None,
+        "exit_slippage_bps": str(
+            side * (1 - exit_price / Decimal(risk[trigger])) * 10000
+        )
+        if trigger
+        else None,
+        "entry_fills": len(entries),
+        "exit_fills": len(exits),
+        "turnover": str(value(entries) + value(exits)),
+        "opened_at": datetime.fromtimestamp(start_ms / 1000, UTC).isoformat(),
+        "exit_at": datetime.fromtimestamp(end_ms / 1000, UTC).isoformat(),
+        "holding_seconds": (end_ms - start_ms) / 1000,
     }
 
 
@@ -235,6 +274,10 @@ def inspect_order(path, venue, item, close_reason):
         elif f["orderLinkId"] == entry_link or (
             related_id and f["orderId"] == related_id
         ):
+            if f["side"] != item["side"] or Decimal(f["execQty"]) <= 0:
+                return transition(
+                    path, item, "RECOVERY_REQUIRED", reason="ENTRY_FILL_MISMATCH"
+                )
             entries.append(f)
         elif (
             f["side"] != item["side"]
@@ -264,6 +307,9 @@ def inspect_order(path, venue, item, close_reason):
         return item
     if not filled:
         if final and reported == bought == sold and bought:
+            first = min(int(f["execTime"]) for f in entries)
+            last = max(int(f["execTime"]) for f in exits)
+            funding = [f for f in funding if first <= int(f["execTime"]) <= last]
             return transition(
                 path, item, "CLOSED", ledger=ledger(item, entries, exits, funding)
             )
@@ -319,6 +365,14 @@ def inspect_order(path, venue, item, close_reason):
         return transition(path, item, "PARTIALLY_FILLED")
     if not protected:
         return transition(path, item, "PROTECTION_PENDING")
+    if pos.get("markPrice"):
+        mark = Decimal(pos["markPrice"])
+        if mark.is_finite() and mark > 0:
+            with database(path) as con:
+                con.execute(
+                    "INSERT OR IGNORE INTO position_samples(intent_id,at,mark) VALUES(?,?,?)",
+                    (item["id"], now.isoformat(), str(mark)),
+                )
     if item["state"] == "PROTECTED" and Decimal(item["filled"]) == filled:
         return item
     return transition(

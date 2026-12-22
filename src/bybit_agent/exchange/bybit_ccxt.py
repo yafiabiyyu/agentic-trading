@@ -64,6 +64,7 @@ class BybitReadLimit(ccxt.RateLimitExceeded):
 class ReadOnlyBybit(ccxt.bybit):
     max_read_retries = 2
     read_retries = 0
+    clock_resyncs = 0
 
     def handle_errors(
         self,
@@ -99,11 +100,27 @@ class ReadOnlyBybit(ccxt.bybit):
     def request(self, path, api=None, method="GET", params=None, config=None):
         # Retry just the failed GET and let CCXT sign it again. Never replay a POST.
         retries = 0
+        resynced = False
         while True:
             try:
                 return super().request(
                     path, api or ["public"], method, params or {}, config or {}
                 )
+            except ccxt.InvalidNonce:
+                if (
+                    method != "GET"
+                    or path not in PRIVATE_PATHS
+                    or api not in ("private", ["private"])
+                    or resynced
+                    or retries >= self.max_read_retries
+                ):
+                    raise
+                # Bybit 10002. Recalibrate only this CCXT client using public server time.
+                self.load_time_difference()
+                resynced = True
+                self.clock_resyncs += 1
+                self.read_retries += 1
+                retries += 1
             except BybitReadLimit as exc:
                 exc.retries = retries
                 delay = max(2**retries, exc.retry_after)
@@ -171,6 +188,9 @@ class BybitReader:
             )
         if markets_from is not None:
             self.client.set_markets_from_exchange(markets_from)
+            self.client.options["timeDifference"] = markets_from.options.get(
+                "timeDifference", 0
+            )
 
     def market(self):
         self.client.load_markets()
