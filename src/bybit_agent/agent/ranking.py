@@ -7,7 +7,12 @@ from typing import Literal
 
 from pydantic import ValidationError
 
-from bybit_agent.agent.analysis import AnalysisError, quiet_provider_logs
+from bybit_agent.agent.analysis import (
+    AnalysisError,
+    provider_details,
+    quiet_provider_logs,
+    usage,
+)
 from bybit_agent.agent.factory import build_ranker
 from bybit_agent.agent.facts import EmaChecks, MarketFacts
 from bybit_agent.agent.schemas import OpportunityRanking
@@ -73,6 +78,7 @@ async def rank_opportunities(
     message = json.dumps(
         {"candidates": [item.model_dump(mode="json") for item in candidates]}
     )
+    agent = None
     try:
         with quiet_provider_logs():
             agent = agent_factory(settings)
@@ -84,10 +90,16 @@ async def rank_opportunities(
         raise AnalysisError("RANKING_TIMEOUT", error_code="RANKING_TIMEOUT") from None
     except Exception:  # noqa: BLE001 - redact provider details
         raise AnalysisError(
-            "RANKING_PROVIDER_ERROR", error_code="RANKING_PROVIDER_ERROR"
+            "RANKING_PROVIDER_ERROR",
+            error_code="RANKING_PROVIDER_ERROR",
+            provider_details=provider_details(agent),
         ) from None
     if getattr(output, "status", None) != "COMPLETED":
-        raise AnalysisError("RANKING_INCOMPLETE", error_code="RANKING_INCOMPLETE")
+        raise AnalysisError(
+            "RANKING_INCOMPLETE",
+            error_code="RANKING_INCOMPLETE",
+            provider_details=provider_details(agent, output),
+        )
     try:
         data = output.content
         result = (
@@ -99,4 +111,5 @@ async def rank_opportunities(
         raise AnalysisError("INVALID_RANKING", error_code="INVALID_RANKING") from None
     if sorted(result.ordered_symbols) != symbols:
         raise AnalysisError("INVALID_RANKING", error_code="INVALID_RANKING")
+    result._usage = usage(output)
     return result

@@ -8,12 +8,14 @@ import time
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from importlib.metadata import version
+from pathlib import Path
 from uuid import uuid4
 
 from pydantic import ValidationError
 
 from bybit_agent.agent.factory import (
     PROMPT_VERSION,
+    SCAN_VERSION,
     build_agent,
     prompt_text,
     validate_llm_settings,
@@ -31,10 +33,42 @@ from bybit_agent.storage.database import (
 class AnalysisError(ValueError):
     """Contains only a safe status code and run ID, never provider response text."""
 
-    def __init__(self, message, *, run_id=None, error_code=None):
+    def __init__(self, message, *, run_id=None, error_code=None, provider_details=None):
         super().__init__(message)
         self.run_id = run_id
         self.error_code = error_code
+        self.provider_details = provider_details or {}
+
+
+def usage(output):
+    metrics = getattr(output, "metrics", None)
+    return {
+        key: value
+        for key in ("input_tokens", "output_tokens", "total_tokens")
+        if isinstance(value := getattr(metrics, key, None), int) and value >= 0
+    }
+
+
+def provider_details(agent, output=None):
+    """Agno may return status ERROR with no HTTP code in the message."""
+    requests = getattr(getattr(agent, "model", None), "requests", [])
+    last = requests[-1] if requests else {}
+    details = {}
+    if "failure" in last:
+        details["provider_failure"] = last["failure"]
+    elif last.get("finish_reason") == "length":
+        details["provider_failure"] = "OUTPUT_TOKEN_LIMIT"
+    if "http_status" in last:
+        details["provider_http_codes"] = [last["http_status"]]
+    elif output is not None:
+        codes = re.findall(
+            r"(?:HTTP\s+|\[|Error code:\s*)([45]\d{2})(?=\b|\])",
+            str(getattr(output, "content", "")),
+            flags=re.IGNORECASE,
+        )
+        if codes:
+            details["provider_http_codes"] = sorted(set(map(int, codes)))
+    return details
 
 
 def validation_details(exc: ValidationError) -> list[dict]:
@@ -103,8 +137,27 @@ def quiet_provider_logs():
             logger.disabled = disabled
 
 
+def scan_request(snapshot, snapshot_id, tools):
+    """Use identical snapshot evidence for a primary and a comparison model."""
+    evidence = {
+        "get_trend_context": tools.get_trend_context(),
+        "get_candles": tools.get_candles("15m", 20),
+        "get_indicators": tools.get_indicators("15m"),
+    }
+    if snapshot.market_context:
+        evidence["get_market_context"] = tools.get_market_context()
+    return {
+        "decision_fields": list(EntryDecision.model_fields),
+        "symbol": snapshot.symbol,
+        "snapshot_id": snapshot_id,
+        "cutoff": snapshot.cutoff.isoformat(),
+        "task": "Analyze the frozen evidence and return only EntryDecision JSON.",
+        "evidence": evidence,
+    }
+
+
 async def analyze_snapshot(
-    settings: Settings, snapshot_id: str, *, agent_factory=build_agent
+    settings: Settings, snapshot_id: str, *, agent_factory=build_agent, prefetch=False
 ) -> dict:
     validate_llm_settings(settings)
     path = settings.storage.database_path
@@ -124,6 +177,7 @@ async def analyze_snapshot(
     run_id = str(uuid4())
     tools = SnapshotTools(path, snapshot_id, max_calls=settings.analysis.max_tool_calls)
     config_json = settings.model_dump_json()
+    prompt_version = SCAN_VERSION if prefetch else PROMPT_VERSION
     audit = {
         "verified_facts": tools.facts.model_dump(mode="json"),
         "run_id": run_id,
@@ -131,8 +185,8 @@ async def analyze_snapshot(
         "started_at": started_at.isoformat(),
         "provider": settings.llm_provider,
         "model_id": settings.llm_model_id,
-        "prompt_version": PROMPT_VERSION,
-        "prompt_hash": hashlib.sha256(prompt_text().encode()).hexdigest(),
+        "prompt_version": prompt_version,
+        "prompt_hash": hashlib.sha256(prompt_text(prompt_version).encode()).hexdigest(),
         "config_hash": hashlib.sha256(config_json.encode()).hexdigest(),
         "config": json.loads(config_json),
         "packages": {
@@ -140,6 +194,10 @@ async def analyze_snapshot(
         },
         "analysis_only": True,
     }
+    lock = Path(__file__).resolve().parents[3] / "uv.lock"
+    audit["lock_hash"] = (
+        hashlib.sha256(lock.read_bytes()).hexdigest() if lock.exists() else None
+    )
     start_analysis_run(path, run_id, snapshot_id, audit)
     timer = time.monotonic()
     status = "FAILED"
@@ -149,18 +207,27 @@ async def analyze_snapshot(
     audit["usage"] = {}
     try:
         with quiet_provider_logs():
-            agent = agent_factory(settings, tools)
-            message = json.dumps(
-                {
-                    "task": "Analyze with the required tools. Return only the final EntryDecision JSON, never the tool response.",
-                    "decision_fields": list(EntryDecision.model_fields),
-                    "prose": "Write thesis_summary and invalidation_description in Indonesian words only. No numbers or indicator names in either field.",
-                    "symbol": snapshot.symbol,
-                    "snapshot_id": snapshot_id,
-                    "cutoff": snapshot.cutoff.isoformat(),
-                    "tool_budget": settings.analysis.max_tool_calls,
-                }
-            )
+            request = {
+                "decision_fields": list(EntryDecision.model_fields),
+                "prose": "Write thesis_summary and invalidation_description in Indonesian words only. No numbers or indicator names in either field.",
+                "symbol": snapshot.symbol,
+                "snapshot_id": snapshot_id,
+                "cutoff": snapshot.cutoff.isoformat(),
+            }
+            if prefetch:
+                if settings.analysis.max_tool_calls < 3 + int(
+                    snapshot.market_context is not None
+                ):
+                    raise AnalysisError("INSUFFICIENT_TOOL_BUDGET")
+                request = scan_request(snapshot, snapshot_id, tools)
+                agent = agent_factory(settings, tools, prefetched=True)
+            else:
+                request["task"] = (
+                    "Analyze with the required tools. Return only the final EntryDecision JSON, never the tool response."
+                )
+                request["tool_budget"] = settings.analysis.max_tool_calls
+                agent = agent_factory(settings, tools)
+            message = json.dumps(request, separators=(",", ":"), allow_nan=False)
             audit["attempts"] = []
             for attempt in range(2):
                 remaining = min(
@@ -172,11 +239,8 @@ async def analyze_snapshot(
                 output = await asyncio.wait_for(
                     agent.arun(message, stream=False), timeout=remaining
                 )
-                metrics = getattr(output, "metrics", None)
-                for key in ("input_tokens", "output_tokens", "total_tokens"):
-                    tokens = getattr(metrics, key, None)
-                    if isinstance(tokens, int):
-                        audit["usage"][key] = audit["usage"].get(key, 0) + tokens
+                for key, tokens in usage(output).items():
+                    audit["usage"][key] = audit["usage"].get(key, 0) + tokens
                 provider_status = getattr(output, "status", "COMPLETED")
                 if provider_status != "COMPLETED":
                     # Agno can return ERROR rather than raising a gateway exception.
@@ -188,16 +252,7 @@ async def analyze_snapshot(
                         in {"ERROR", "PAUSED", "CANCELLED", "RUNNING", "PENDING"}
                         else "UNKNOWN"
                     )
-                    audit["provider_http_codes"] = sorted(
-                        {
-                            int(match)
-                            for match in re.findall(
-                                r"(?:HTTP\s+|\[)([45]\d{2})(?=\b|\])",
-                                str(getattr(output, "content", "")),
-                                flags=re.IGNORECASE,
-                            )
-                        }
-                    )
+                    audit.update(provider_details(agent, output))
                 try:
                     proposal = validate_proposal(output, tools)
                     audit["attempts"].append(
@@ -271,7 +326,7 @@ async def analyze_snapshot(
             ).isoformat()
             if proposal.max_holding_minutes
             else None,
-            "prompt_version": PROMPT_VERSION,
+            "prompt_version": prompt_version,
             "model_id": settings.llm_model_id,
             "schema_version": 1,
             "analysis_only": True,
@@ -290,7 +345,10 @@ async def analyze_snapshot(
         error_code = str(exc)
     except Exception:  # noqa: BLE001 -- sanitize unknown gateway errors at the run boundary
         error_code = "PROVIDER_OR_RUNTIME_ERROR"
+        audit.update(provider_details(agent))
     finally:
+        if decision is None and agent is not None:
+            audit.update(provider_details(agent))
         audit.update(
             status=status,
             error_code=error_code,
@@ -312,10 +370,21 @@ async def analyze_snapshot(
             detail += "; provider_http=" + ",".join(
                 map(str, audit["provider_http_codes"])
             )
+        if audit.get("provider_failure"):
+            detail += f"; provider_failure={audit['provider_failure']}"
         raise AnalysisError(
             f"Analysis failed: {error_code}{detail}; run_id={run_id}",
             run_id=run_id,
             error_code=error_code,
+            provider_details={
+                "analysis_seconds": round(audit["duration_seconds"], 3),
+                "provider_request_count": len(audit["provider_requests"]),
+                **{
+                    k: audit[k]
+                    for k in ("provider_http_codes", "provider_failure")
+                    if k in audit
+                },
+            },
         )
     return {
         "run_id": run_id,

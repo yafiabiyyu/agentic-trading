@@ -27,6 +27,14 @@ def main():
             if output is not None:
                 emit(output)
             return
+        if args.command == "diagnose" and args.llm:
+            from bybit_agent.agent.probe import probe_llm
+
+            result = asyncio.run(probe_llm(settings))
+            emit(result)
+            if result["status"] != "SUCCEEDED":
+                raise SystemExit(1)
+            return
         if args.account and not (settings.api_key and settings.api_secret):
             raise ValueError(
                 "Set BYBIT_DEMO_API_KEY and BYBIT_DEMO_API_SECRET locally for --account"

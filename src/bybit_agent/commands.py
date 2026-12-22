@@ -26,12 +26,21 @@ def parse_args():
     )
     actions = root.add_subparsers(dest="command", required=True)
     for name, help_text in (
-        ("diagnose", "Inspect Bybit market or Demo account"),
+        ("diagnose", "Inspect Bybit market, Demo account or LLM route"),
         ("snapshot", "Collect closed candles without LLM"),
         ("analyze-once", "Analyze a symbol or saved snapshot without orders"),
         ("size", "Preview linear USDT sizing using public instrument metadata"),
         ("evaluate", "Replay stored decisions with closed 1m candles"),
         ("report", "Show portfolio, signal and version metrics"),
+        (
+            "reflect",
+            "Inspect facts or request a post-trade opinion for a closed Demo intent",
+        ),
+        ("experiment-init", "Freeze upcoming holdout and forward windows"),
+        (
+            "experiment-report",
+            "Inspect a registered experiment, optionally refresh public data",
+        ),
         ("recover", "Mark interrupted analysis runs"),
         ("scan", "Rank liquid USDT perpetual candidates without LLM"),
         ("watch", "Scan and stream multiple USDT perpetual pairs without orders"),
@@ -43,8 +52,43 @@ def parse_args():
     ):
         parser = actions.add_parser(name, help=help_text)
         parser.add_argument("--config", type=Path)
-        if name not in ("recover", "scan", "watch", "reconcile"):
+        if name not in (
+            "recover",
+            "scan",
+            "watch",
+            "reconcile",
+            "reflect",
+            "experiment-init",
+            "experiment-report",
+        ):
             parser.add_argument("--symbol")
+        if name.startswith("experiment-"):
+            parser.add_argument("--name", required=True)
+        if name == "experiment-init":
+            parser.add_argument("--mode", choices=["preview", "demo"], required=True)
+            for param in ("holdout-days", "forward-days", "min-trades"):
+                parser.add_argument("--" + param, type=int, required=True)
+            parser.add_argument("--previous-model")
+        if name == "experiment-report":
+            parser.add_argument(
+                "--refresh",
+                action="store_true",
+                help="Download missing closed public candles",
+            )
+            parser.add_argument(
+                "--compare-previous",
+                type=int,
+                choices=range(1, 101),
+                metavar="N",
+                help="Request up to N paired opinions from the registered previous model",
+            )
+        if name == "reflect":
+            parser.add_argument("--intent-id", required=True)
+            parser.add_argument(
+                "--llm",
+                action="store_true",
+                help="Request and store a read-only opinion",
+            )
         if name in ("scan", "watch", "schedule", "run-demo"):
             parser.add_argument(
                 "--top", type=int, choices=range(1, 11), help="Number of candidates"
@@ -73,6 +117,12 @@ def parse_args():
             parser.add_argument(
                 "--account", action="store_true", help="Read private Demo account"
             )
+        if name == "diagnose":
+            parser.add_argument(
+                "--llm",
+                action="store_true",
+                help="Test a small JSON reply without Bybit or storage",
+            )
         if name == "analyze-once":
             parser.add_argument(
                 "--snapshot-id", help="Use a fresh snapshot without Bybit requests"
@@ -100,6 +150,9 @@ def parse_args():
             )
         if name == "run-demo":
             parser.add_argument(
+                "--experiment", help="Use a registered time window and configuration"
+            )
+            parser.add_argument(
                 "--dry-run",
                 action="store_true",
                 help="Preview --scan ranking with Demo account reads only",
@@ -117,12 +170,18 @@ def parse_args():
                 "--risk-pct", type=positive, help="Risk as percentage points, e.g. 0.25"
             )
     args = root.parse_args()
+    if args.command == "diagnose" and args.llm and (args.account or args.symbol):
+        root.error("--llm cannot be combined with --account or --symbol")
     if getattr(args, "snapshot_id", None) is not None and (
         args.account or args.symbol or not args.snapshot_id
     ):
         root.error("--snapshot-id cannot be combined with --account or --symbol")
     if getattr(args, "scan", False) and args.symbol:
         root.error("Choose --scan or --symbol")
+    if getattr(args, "experiment", None) is not None and (
+        not args.experiment.strip() or not args.scan
+    ):
+        root.error("--experiment requires a name and --scan")
     if args.command in ("run-demo", "schedule") and args.top and not args.scan:
         root.error("--top requires --scan")
     if getattr(args, "dry_run", False) and (not args.scan or args.confirm_demo):
@@ -206,6 +265,33 @@ def dispatch(settings, args):
     cmd = args.command
     if cmd == "size":
         return preview(settings, args)
+    if cmd == "reflect":
+        from bybit_agent.evaluation.quality import post_trade
+
+        return post_trade(settings, args.intent_id, ask_agent=args.llm)
+    if cmd == "experiment-init":
+        from bybit_agent.evaluation.experiment import Plan, register
+
+        return register(
+            settings,
+            Plan(
+                name=args.name,
+                mode=args.mode,
+                holdout_days=args.holdout_days,
+                forward_days=args.forward_days,
+                min_trades=args.min_trades,
+                previous_model=args.previous_model,
+            ),
+        )
+    if cmd == "experiment-report":
+        from bybit_agent.evaluation.forward import experiment_report
+
+        return experiment_report(
+            settings,
+            args.name,
+            refresh=args.refresh,
+            compare=args.compare_previous or 0,
+        )
     if cmd == "history":
         from bybit_agent.storage.operations import history
 
@@ -278,6 +364,7 @@ def dispatch(settings, args):
             continuous=args.continuous,
             confirmed=getattr(args, "confirm_demo", False),
             paper=getattr(args, "paper", False),
+            experiment=getattr(args, "experiment", None),
             emit=emit,
         )
         # A rejected alternative must not turn a successful selection into a CLI error.

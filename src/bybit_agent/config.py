@@ -30,7 +30,8 @@ class AnalysisSettings(Model):
     plan_ttl_seconds: int = Field(default=90, gt=0)
     max_quote_age_seconds: int = Field(default=5, gt=0)
     max_entry_deviation_fraction: float = Field(default=0.0015, gt=0, lt=1)
-    max_output_tokens: int = Field(default=2500, ge=256, le=16000)
+    max_output_tokens: int = Field(default=5000, ge=256, le=16000)
+    max_review_output_tokens: int = Field(default=4096, ge=256, le=16000)
 
 
 class RiskSettings(Model):
@@ -50,11 +51,17 @@ class PaperSettings(Model):
     funding_bps_per_8h: Decimal = Field(default=Decimal(0), ge=-100, le=100)
 
 
+class PricingSettings(Model):
+    input_usd_per_million: Decimal | None = Field(default=None, ge=0)
+    output_usd_per_million: Decimal | None = Field(default=None, ge=0)
+
+
 class ScheduleSettings(Model):
     close_buffer_seconds: int = Field(default=5, ge=1, le=60)
     candidates: int = Field(default=3, ge=1, le=10)
     exclude_bases: list[str] = ["BTC", "ETH", "SOL"]
     analysis_concurrency: int = Field(default=3, ge=1, le=5)
+    prefetch_evidence: bool = True
     ranking_timeout_seconds: int = Field(default=20, ge=1, le=60)
     rescan_seconds: int = Field(default=300, ge=60, le=3600)
     display_seconds: int = Field(default=5, ge=1, le=60)
@@ -97,6 +104,7 @@ class Settings(BaseSettings):
     analysis: AnalysisSettings = Field(default_factory=AnalysisSettings)
     risk: RiskSettings = Field(default_factory=RiskSettings)
     paper: PaperSettings = Field(default_factory=PaperSettings)
+    pricing: PricingSettings = Field(default_factory=PricingSettings)
     schedule: ScheduleSettings = Field(default_factory=ScheduleSettings)
     execution: ExecutionSettings = Field(default_factory=ExecutionSettings)
     storage: StorageSettings = Field(default_factory=StorageSettings)
@@ -112,9 +120,58 @@ class Settings(BaseSettings):
     llm_structured_outputs: bool = Field(
         default=False, validation_alias="LLM_STRUCTURED_OUTPUTS"
     )
+    llm_temperature: float | None = Field(
+        default=None, validation_alias="LLM_TEMPERATURE", ge=0, le=2
+    )
+    llm_top_p: float | None = Field(
+        default=None, validation_alias="LLM_TOP_P", gt=0, le=1
+    )
+    llm_frequency_penalty: float | None = Field(
+        default=None, validation_alias="LLM_FREQUENCY_PENALTY", ge=-2, le=2
+    )
+    llm_presence_penalty: float | None = Field(
+        default=None, validation_alias="LLM_PRESENCE_PENALTY", ge=-2, le=2
+    )
+    llm_seed: int | None = Field(default=None, validation_alias="LLM_SEED")
+    llm_reasoning_effort: (
+        Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"] | None
+    ) = Field(default=None, validation_alias="LLM_REASONING_EFFORT")
     llm_api_key: SecretStr | None = Field(
         default=None, validation_alias="LLM_API_KEY", exclude=True
     )
+
+    @field_validator(
+        "llm_temperature",
+        "llm_top_p",
+        "llm_frequency_penalty",
+        "llm_presence_penalty",
+        "llm_seed",
+        "llm_reasoning_effort",
+        mode="before",
+    )
+    @classmethod
+    def optional_generation_value(cls, value):
+        if isinstance(value, str):
+            return value.strip() or None
+        if isinstance(value, bool):
+            # Pydantic converts ValueError into a field error. TypeError escapes validation.
+            raise ValueError("Expected a numeric or text model parameter")  # noqa: TRY004
+        return value
+
+    def generation_options(self) -> dict:
+        """Only forward explicitly configured, non-secret generation parameters."""
+        return {
+            key: value
+            for key, value in {
+                "temperature": self.llm_temperature,
+                "top_p": self.llm_top_p,
+                "frequency_penalty": self.llm_frequency_penalty,
+                "presence_penalty": self.llm_presence_penalty,
+                "seed": self.llm_seed,
+                "reasoning_effort": self.llm_reasoning_effort,
+            }.items()
+            if value is not None
+        }
 
     @field_validator("api_key", "api_secret", "llm_api_key", mode="before")
     @classmethod

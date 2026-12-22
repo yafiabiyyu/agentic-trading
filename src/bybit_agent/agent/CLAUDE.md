@@ -2,7 +2,7 @@
 
 Lapisan analisis LLM: runner Agno sekali-jalan, validasi proposal, ranker
 antar-kandidat. Modul ini TIDAK boleh menyentuh broker/exchange tulis; semua
-akses data lewat 5 tools read-only yang terikat snapshot.
+akses data lewat tools read-only yang terikat snapshot.
 
 ## Alur inti (`analysis.py`)
 
@@ -19,7 +19,8 @@ akses data lewat 5 tools read-only yang terikat snapshot.
 | Konstanta | Nilai |
 |---|---|
 | `PROMPT_VERSION` | `entry_v3` |
-| `REVIEW_VERSION` | `review_v2` |
+| `SCAN_VERSION` | `entry_scan_v2` |
+| `REVIEW_VERSION` | `review_v3` |
 | `RANKING_VERSION` | `ranking_v1` |
 
 Prompt lama (`entry_v1.md`, `entry_v2.md`, `review_v1.md`) hash-nya sudah diaudit
@@ -36,6 +37,6 @@ ke DB — JANGAN diedit. Prompt baru = file versi baru + bump konstanta.
   1 kandidat lolos → tanpa LLM (`ONLY_ELIGIBLE_CANDIDATE`).
 - Tools (`tools.py`): hanya menerima snapshot schema 2/3; batas candle limit 1-100,
   history limit 1-20, `max_calls` dari setting.
-- Review (`review.py`, `review_v2.md`): dipakai monitor execution untuk HOLD/CLOSE
+- Review (`review.py`, `review_v3.md`): dipakai monitor execution untuk HOLD/CLOSE
   per penutupan 15m; hasil review tidak mengeksekusi order sendiri.
 - `quiet_provider_logs()` mematikan logger Agno; jangan hapus.
