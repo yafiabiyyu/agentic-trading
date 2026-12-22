@@ -34,7 +34,19 @@ def readiness(
         reasons.append("EXISTING_EXPOSURE")
     if account.equity <= 0 or account.available <= 0:
         reasons.append("NO_MARGIN")
-    if account.daily_blocked:
+    if not account.collateral_ok or account.outstanding_margin > 0:
+        reasons.append("CROSS_COLLATERAL_OR_EXPOSURE")
+    if (
+        account.im_rate >= settings.risk.max_im_rate
+        or account.mm_rate >= settings.risk.max_mm_rate
+    ):
+        reasons.append("CROSS_MARGIN_USAGE")
+    if (
+        abs(2 * quote.mark / (quote.bid + quote.ask) - 1) * BPS
+        > settings.risk.max_mark_deviation_bps
+    ):
+        reasons.append("MARK_DEVIATION")
+    if account.daily_blocked or account.daily_remaining == 0:
         reasons.append("DAILY_LOSS_LIMIT")
     if (
         quote.ask < quote.bid
@@ -76,11 +88,22 @@ def assess(
         d.entry_reference,
         d.stop_loss,
         d.take_profit,
+        holding_until=d.max_holding_until,
     )
 
 
 def size(
-    settings, market, account, quote, now, long, reference, stop_price, target_price
+    settings,
+    market,
+    account,
+    quote,
+    now,
+    long,
+    reference,
+    stop_price,
+    target_price,
+    *,
+    holding_until=None,
 ):
     result = Verdict(
         allowed=False,
@@ -116,11 +139,35 @@ def size(
     target_fill = step(target * (1 - sign * slip), market.tick, up=not long)
     loss = (abs(entry - stop_fill) + (entry + stop_fill) * fee) * size
     reward = ((target_fill - entry) * sign - (entry + target_fill) * fee) * size
+    funding = Decimal(0)
+    if (
+        holding_until
+        and quote.next_funding_at
+        and quote.next_funding_at <= holding_until
+    ):
+        if quote.next_funding_at <= now or quote.funding_rate is None:
+            result.reasons.append("FUNDING_UNVERIFIED")
+            return result
+        # Reserve adverse funding at the current rate, never credit expected receipts.
+        hours = int((holding_until - quote.next_funding_at).total_seconds() // 3600)
+        funding = (
+            max(Decimal(0), sign * quote.funding_rate)
+            * (1 + hours // market.funding_hours)
+            * size
+            * max(quote.mark, entry)
+        )
+        loss += funding
+        reward -= funding
     result.reward_risk = reward / loss
     if result.reward_risk < risk.min_reward_risk:
         result.reasons.append("LOW_REWARD_RISK")
     result.budget = account.equity * Decimal(str(risk.per_trade_equity_fraction))
+    if account.daily_remaining is not None:
+        result.budget = min(result.budget, account.daily_remaining)
     result.stop_fraction = abs(price - stop) / price
+    if result.stop_fraction * BPS < risk.min_stop_bps or stop_fill <= 0:
+        result.reasons.append("STOP_TOO_TIGHT")
+        return result
     try:
         calc = calculate(
             account.equity,
@@ -136,14 +183,18 @@ def size(
     result.reference_notional = calc.notional
     result.reference_leverage = calc.leverage
     cap = account.equity * Decimal(str(risk.max_notional_equity_fraction))
-    unit = max(price, entry) * size
     margin_unit = max(quote.mark, price, entry) * size
+    stressed = loss + margin_unit * risk.gap_stress_bps / BPS
+    stress_budget = account.equity * risk.stress_equity_fraction
+    if account.daily_remaining is not None:
+        stress_budget = min(stress_budget, account.daily_remaining)
     # Never round the risk budget up to match the widget's whole-dollar display.
     qty = step(
         min(
             calc.notional / (reference * size),
             result.budget / loss,
-            cap / unit,
+            cap / margin_unit,
+            stress_budget / stressed,
             market.maximum,
         ),
         market.step,
@@ -167,7 +218,10 @@ def size(
             * fee
             * size
         )
-        affordable = step(account.available / margin_per_contract, market.step)
+        headroom = min(
+            account.available, account.equity * (risk.max_im_rate - account.im_rate)
+        )
+        affordable = step(headroom / margin_per_contract, market.step)
         if affordable >= qty:
             break
         qty = affordable
@@ -176,8 +230,14 @@ def size(
     result.estimated_margin = qty * margin_per_contract
     result.effective_leverage = result.notional / account.equity
     result.initial_risk = qty * loss
+    result.funding_reserve = qty * funding
+    result.stress_loss = qty * stressed
     result.estimated_cost = qty * (loss - abs(price - stop) * size)
-    if qty < market.minimum or min(entry, price) * size * qty < market.min_notional:
+    if (
+        qty <= 0
+        or qty < market.minimum
+        or min(entry, price) * size * qty < market.min_notional
+    ):
         result.reasons.append("BELOW_MINIMUM")
     if (
         result.initial_risk > result.budget

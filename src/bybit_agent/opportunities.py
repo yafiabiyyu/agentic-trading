@@ -61,6 +61,11 @@ def screen(item, *, preview):
             "max_leverage",
             "initial_risk",
             "estimated_cost",
+            "effective_leverage",
+            "estimated_margin",
+            "stress_loss",
+            "funding_reserve",
+            "budget",
         },
     )
     item.event["metrics"] = option.model_dump(
