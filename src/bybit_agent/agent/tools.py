@@ -16,6 +16,7 @@ from pydantic import AwareDatetime, Field, validate_call
 from bybit_agent.agent.facts import MarketFacts
 from bybit_agent.config import Model
 from bybit_agent.domain.models import Candle, TrendContext
+from bybit_agent.domain.trading import Quote
 from bybit_agent.storage.database import load_snapshot, recent_decisions
 
 Timeframe = Literal["15m", "1h", "4h"]
@@ -155,6 +156,13 @@ class SnapshotTools:
         )
 
     @validate_call
+    def get_market_context(self) -> dict:
+        """Read the frozen bid, ask, mark and funding context when collected."""
+        if self._snapshot.market_context is None:
+            raise ValueError("Market context unavailable")
+        return self._result("get_market_context", self._snapshot.market_context)
+
+    @validate_call
     def get_account_state(self) -> dict:
         """Read frozen demo account state; explicitly report when it was not collected."""
         state = self._snapshot.account_state
@@ -174,7 +182,7 @@ class SnapshotTools:
         )
 
     def as_agno_tools(self) -> list:
-        """Return only the five approved callables for Agno's tools argument."""
+        """Expose quote context only when this snapshot contains it."""
 
         def json_tool(function):
             @wraps(function)
@@ -199,11 +207,12 @@ class SnapshotTools:
                 self.get_indicators,
                 self.get_account_state,
                 self.get_recent_decisions,
+                *([self.get_market_context] if self._snapshot.market_context else []),
             ]
         ]
 
 
-def tool_output_schemas() -> dict:
+def tool_output_schemas(*, include_market=False) -> dict:
     """Export Pydantic response contracts without constructing an agent/provider."""
     return {
         name: ToolResult[payload].model_json_schema()
@@ -213,5 +222,6 @@ def tool_output_schemas() -> dict:
             "get_indicators": IndicatorPayload,
             "get_account_state": AccountPayload,
             "get_recent_decisions": HistoryPayload,
+            **({"get_market_context": Quote} if include_market else {}),
         }.items()
     }

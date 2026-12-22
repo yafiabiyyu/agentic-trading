@@ -2,7 +2,7 @@ import re
 from typing import Annotated, Literal
 from unicodedata import normalize
 
-from pydantic import AfterValidator, Field
+from pydantic import AfterValidator, Field, PrivateAttr
 
 from bybit_agent.agent.facts import EmaChecks
 from bybit_agent.config import Model
@@ -52,6 +52,7 @@ class PositionReview(Model):
 
 
 class OpportunityRanking(Model):
+    _usage: dict = PrivateAttr(default_factory=dict)
     action: Literal["SELECT", "WAIT"]
     ordered_symbols: list[str] = Field(min_length=1, max_length=10)
     reason_summary: QualitativeText = Field(min_length=1, max_length=400)

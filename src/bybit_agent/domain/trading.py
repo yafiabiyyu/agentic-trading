@@ -86,6 +86,8 @@ class Quote(Model):
     ask: Decimal = Field(gt=0)
     mark: Decimal = Field(gt=0)
     observed_at: AwareDatetime
+    funding_rate: Decimal | None = None
+    next_funding_at: AwareDatetime | None = None
 
 
 class Account(Model):

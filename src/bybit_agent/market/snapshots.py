@@ -115,10 +115,12 @@ def collect_snapshot(
     if account_state is not None:
         account_state = {**account_state, "observed_at": datetime.now(UTC).isoformat()}
     cutoff = datetime.fromtimestamp(cutoff_ms / 1000, UTC)
+    quote = getattr(reader, "last_quote", None)
     return Snapshot(
         symbol=reader.symbol,
         cutoff=cutoff,
         collected_at=collection_time(cutoff),
         frames=frames,
         account_state=account_state,
+        market_context=quote,
     )

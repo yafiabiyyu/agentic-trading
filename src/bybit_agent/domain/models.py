@@ -4,6 +4,7 @@ from typing import Literal
 from pydantic import AwareDatetime, Field, model_validator
 
 from bybit_agent.config import Model
+from bybit_agent.domain.trading import Quote
 
 
 class Candle(Model):
@@ -48,9 +49,12 @@ class Snapshot(Model):
     collected_at: AwareDatetime
     frames: dict[str, Frame]
     account_state: dict | None = None
+    market_context: Quote | None = None
 
     @model_validator(mode="after")
     def times(self):
         if self.collected_at < self.cutoff:
             raise ValueError("Collection precedes cutoff")
+        if self.market_context and self.market_context.observed_at > self.cutoff:
+            raise ValueError("Market context after snapshot cutoff")
         return self

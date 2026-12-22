@@ -108,9 +108,8 @@ class DemoReader(BybitReader):
             raise ValueError("ONE_WAY_UNVERIFIED")
         return rows[0]
 
-    def account_quote(self):
-        client = self.client
-        wallet = client.private_get_v5_account_wallet_balance(
+    def wallet(self):
+        wallet = self.client.private_get_v5_account_wallet_balance(
             {"accountType": "UNIFIED", "coin": "USDT"}
         )
         wallet_data = wallet["result"]["list"][0]
@@ -118,6 +117,17 @@ class DemoReader(BybitReader):
         coin = next((c for c in coins if c["coin"] == "USDT"), None)
         if coin is None:
             raise ValueError("USDT balance unavailable")
+        return wallet_data, coin, stamp(wallet["time"])
+
+    def equity_sample(self):
+        data, coin, observed = self.wallet()
+        equity, usd = number(coin["equity"]), number(coin["usdValue"])
+        if equity > 0 and usd > 0:
+            equity = min(equity, number(data["totalEquity"]) * equity / usd)
+        return equity, observed
+
+    def account_quote(self):
+        client = self.client
         mode = client.private_get_v5_account_info()["result"]["marginMode"]
         pos = self.position()
         all_usdt = {"category": "linear", "settleCoin": "USDT", "limit": 50}
@@ -126,6 +136,7 @@ class DemoReader(BybitReader):
             for p in pages(client.private_get_v5_position_list, all_usdt)
         )
         orders = sum(1 for _ in pages(client.private_get_v5_order_realtime, all_usdt))
+        wallet_data, coin, observed = self.wallet()
         available = number(coin["walletBalance"]) - sum(
             number(coin.get(k))
             for k in (
@@ -148,7 +159,7 @@ class DemoReader(BybitReader):
         account = Account(
             equity=equity,
             available=available,
-            observed_at=stamp(wallet["time"]),
+            observed_at=observed,
             cross=mode == "REGULAR_MARGIN",
             one_way=True,
             leverage=number(pos["leverage"]),
@@ -156,15 +167,23 @@ class DemoReader(BybitReader):
             orders=orders,
             daily_blocked=False,
         )
-        response = client.public_get_v5_market_tickers(self.params)
+        self.last_quote = self.market_quote()
+        return account, self.last_quote
+
+    def market_quote(self):
+        response = self.client.public_get_v5_market_tickers(self.params)
         ticker = response["result"]["list"][0]
         if ticker["symbol"] != self.params["symbol"]:
             raise ValueError("Ticker mismatch")
-        return account, Quote(
+        return Quote(
             bid=ticker["bid1Price"],
             ask=ticker["ask1Price"],
             mark=ticker["markPrice"],
             observed_at=stamp(response["time"]),
+            funding_rate=ticker.get("fundingRate") or None,
+            next_funding_at=stamp(ticker["nextFundingTime"])
+            if ticker.get("nextFundingTime")
+            else None,
         )
 
     def order(self, link):
