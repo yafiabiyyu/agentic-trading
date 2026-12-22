@@ -17,7 +17,7 @@ def database(path: Path):
     with closing(sqlite3.connect(path, timeout=15)) as connection, connection:
         connection.execute("BEGIN IMMEDIATE")
         version = connection.execute("PRAGMA user_version").fetchone()[0]
-        if version not in (0, 1, 2, 3, 4):
+        if version not in (0, 1, 2, 3, 4, 5):
             raise ValueError("Unsupported database schema version")
         if version == 0:
             connection.execute(
@@ -62,6 +62,18 @@ def database(path: Path):
 
             migrate(connection)
             connection.execute("PRAGMA user_version = 4")
+        if version < 5:
+            connection.execute("""CREATE TABLE experiments (
+                name TEXT PRIMARY KEY, payload TEXT NOT NULL)""")
+            connection.execute("""CREATE TABLE experiment_results (
+                name TEXT NOT NULL, decision_id TEXT NOT NULL, payload TEXT NOT NULL,
+                PRIMARY KEY(name,decision_id))""")
+            connection.execute("""CREATE TABLE reflections (
+                intent_id TEXT PRIMARY KEY, payload TEXT NOT NULL)""")
+            connection.execute("""CREATE TABLE position_samples (
+                intent_id TEXT, at TEXT, mark TEXT, equity TEXT,
+                PRIMARY KEY(intent_id,at))""")
+            connection.execute("PRAGMA user_version = 5")
         yield connection
 
 
@@ -93,6 +105,11 @@ def _upsert_candles(connection, exchange, symbol, timeframe, candles, observed_a
 def save_snapshot(path: Path, snapshot: Snapshot) -> str:
     from bybit_agent.market.snapshots import INTERVALS
 
+    if (
+        snapshot.market_context
+        and snapshot.market_context.observed_at > snapshot.cutoff
+    ):
+        raise ValueError("Snapshot contains future quote")
     for timeframe, frame in snapshot.frames.items():
         if timeframe not in INTERVALS:
             raise ValueError("Unsupported snapshot timeframe")

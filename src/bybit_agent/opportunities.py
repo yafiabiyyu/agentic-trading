@@ -48,6 +48,21 @@ def screen(item, *, preview):
         return None
     snap = load_snapshot(item.settings.storage.database_path, decision.snapshot_id)
     option = opportunity(item.row, decision, snap, quote, verdict)
+    item.event["sizing"] = verdict.model_dump(
+        mode="json",
+        include={
+            "quantity",
+            "notional",
+            "entry",
+            "stop",
+            "target",
+            "reference_leverage",
+            "exchange_leverage",
+            "max_leverage",
+            "initial_risk",
+            "estimated_cost",
+        },
+    )
     item.event["metrics"] = option.model_dump(
         mode="json",
         exclude={
@@ -107,6 +122,7 @@ def choose(settings, candidates, batch, *, preview) -> Candidate | None:
             ).hexdigest(),
         )
         result = asyncio.run(rank_opportunities(settings, list(options.values())))
+        batch["usage"] = getattr(result, "_usage", {})
         ordered = result.ordered_symbols
         action = result.action
         batch["reason"] = result.reason_summary
@@ -124,6 +140,7 @@ def choose(settings, candidates, batch, *, preview) -> Candidate | None:
     winner.event["selected"] = True
     batch.update(
         status="SELECTED",
+        selected_at=datetime.now(UTC).isoformat(),
         selected_symbol=winner.decision.symbol,
         decision_id=winner.decision.decision_id,
         action=winner.decision.action,

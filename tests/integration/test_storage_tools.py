@@ -88,7 +88,7 @@ def test_schema_one_migration_preserves_payload(tmp_path):
         )
         con.execute("PRAGMA user_version=1")
     with database(path) as con:
-        assert con.execute("PRAGMA user_version").fetchone()[0] == 4
+        assert con.execute("PRAGMA user_version").fetchone()[0] == 5
         assert con.execute("SELECT payload FROM market_snapshots").fetchone()[0] == text
         assert con.execute("SELECT count(*) FROM candles").fetchone()[0] == 1500
     with pytest.raises(ValueError, match="Legacy"):

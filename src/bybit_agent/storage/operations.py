@@ -46,12 +46,12 @@ def encode(data):
     )
 
 
-def claim(path, kind, symbol, close_ms):
+def claim(path, kind, symbol, close_ms, *, initial=None):
     with database(path) as con:
         return bool(
             con.execute(
-                "INSERT OR IGNORE INTO events VALUES (?,?,?,'RUNNING','{}')",
-                (kind, symbol, close_ms),
+                "INSERT OR IGNORE INTO events VALUES (?,?,?,'RUNNING',?)",
+                (kind, symbol, close_ms, encode(initial or {})),
             ).rowcount
         )
 
@@ -73,8 +73,8 @@ def history(path, symbol=None, limit=10):
         raise ValueError("Expected 1 to 100 events")
     uri = path.resolve().as_uri() + "?mode=ro"
     with closing(sqlite3.connect(uri, uri=True)) as con:
-        if con.execute("PRAGMA user_version").fetchone()[0] != 4:
-            raise ValueError("History requires SQLite schema version 4")
+        if con.execute("PRAGMA user_version").fetchone()[0] not in (4, 5):
+            raise ValueError("History requires SQLite schema version 4 or 5")
         rows = con.execute(
             """SELECT kind, symbol, close_ms, status, payload FROM events
             WHERE (? IS NULL OR symbol=?) ORDER BY close_ms DESC, symbol, kind LIMIT ?""",
@@ -91,6 +91,8 @@ def history(path, symbol=None, limit=10):
         }
         for name in (
             "mode",
+            "experiment",
+            "selected_at",
             "stage",
             "error_type",
             "error_code",
@@ -103,6 +105,11 @@ def history(path, symbol=None, limit=10):
             "http_status",
             "ret_code",
             "read_retries",
+            "clock_resyncs",
+            "provider_http_codes",
+            "provider_failure",
+            "analysis_seconds",
+            "provider_request_count",
             "retry_blocked",
             "retry_after",
             "action",
@@ -110,6 +117,7 @@ def history(path, symbol=None, limit=10):
             "selected_symbol",
             "rank",
             "metrics",
+            "sizing",
             "ordered_symbols",
             "candidates",
             "model_id",
