@@ -18,7 +18,7 @@ from bybit_agent.storage.operations import encode
 
 def experiment(settings, symbol):
     params = {
-        "version": "minute-v1",
+        "version": "minute-v2",
         "paper": settings.paper.model_dump(mode="json"),
         "risk": settings.risk.model_dump(mode="json"),
         "symbol": symbol,
@@ -49,7 +49,17 @@ def fetch_minutes(client, symbol, start_ms, until_ms):
     return bars
 
 
-def inputs(path, settings, d, client, now_ms, *, cache_key=None, end_at=None):
+def inputs(
+    path,
+    settings,
+    d,
+    client,
+    now_ms,
+    *,
+    cache_key=None,
+    end_at=None,
+    frozen_market=None,
+):
     start, end = window(d, settings)
     key = cache_key or d.decision_id
     if end_at is not None:
@@ -64,6 +74,11 @@ def inputs(path, settings, d, client, now_ms, *, cache_key=None, end_at=None):
     cached = json.loads(row[0]) if row else None
     bars = [Candle.model_validate(b) for b in cached["bars"]] if cached else []
     market = Instrument.model_validate(cached["instrument"]) if cached else None
+    if market and frozen_market and market != frozen_market:
+        raise ValueError("Instrument differs from frozen metadata")
+    if cache_key and not frozen_market:
+        raise ValueError("Registered replay requires frozen instrument metadata")
+    market = frozen_market or market
     if client:
         market = market or instrument(client.market(d.symbol), client)
         stop = min(now_ms // MINUTE * MINUTE, until)
@@ -119,6 +134,12 @@ class Portfolio:
             self.equity,
             bool(self.active_until),
             self.blocked,
+            daily_remaining=max(
+                Decimal(0),
+                self.equity
+                - self.opening
+                * (1 - Decimal(str(self.settings.risk.daily_loss_equity_fraction))),
+            ),
         )
         if result["status"] == "GAP":
             raise ValueError("Gap in evaluation data")
@@ -155,13 +176,16 @@ def replay(settings, symbol=None, offline=False, client=None):
         snap = load_snapshot(path, d.snapshot_id)
         if snap.symbol != d.symbol or snap.collected_at > d.created_at:
             raise ValueError("Decision and source snapshot disagree")
-        market, bars = inputs(path, settings, d, client, now_ms)
+        market, bars = inputs(
+            path, settings, d, client, now_ms, frozen_market=snap.instrument
+        )
         if not market:
             raise ValueError("No cached evaluation inputs. Run evaluate online first")
         result = portfolio.apply(d, market, bars)
         frame = snap.frames["15m"]
         bias = frame.trend.price_vs_ema200
         result.update(
+            metadata_source="snapshot" if snap.instrument else "refresh_time",
             model=d.model_id,
             prompt=d.prompt_version,
             prompt_hash=meta["prompt_hash"],

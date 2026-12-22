@@ -49,6 +49,7 @@ def simulate(
     equity: Decimal,
     occupied=False,
     blocked=False,
+    daily_remaining=None,
 ):
     start, end = window(d, settings)
     start_ms = int(start.timestamp() * 1000)
@@ -89,6 +90,7 @@ def simulate(
         positions=int(occupied),
         orders=0,
         daily_blocked=blocked,
+        daily_remaining=daily_remaining,
     )
     verdict = assess(
         settings,

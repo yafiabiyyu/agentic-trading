@@ -95,22 +95,29 @@ def trade_facts(con, item):
     sign = 1 if item["side"] == "Buy" else -1
     moves = [sign * (mark / price - 1) * 100 for mark in marks]
     flags = []
+    audit = con.execute(
+        "SELECT payload FROM execution_events WHERE intent_id=? AND state='LEDGER_AUDIT' ORDER BY id DESC LIMIT 1",
+        (ident,),
+    ).fetchone()
+    if not audit or json.loads(audit[0]).get("status") != "MATCHED":
+        flags.append("LEDGER_UNVERIFIED")
     if "PROTECTED" not in states:
         flags.append("PROTECTION_UNVERIFIED")
     if "RECOVERY_REQUIRED" in states:
         flags.append("RECOVERY_OBSERVED")
-    if item.get("close_reason") == "MISSING_PROTECTION":
-        flags.append("MISSING_PROTECTION")
+    if item.get("close_reason") in {
+        "MISSING_PROTECTION",
+        "POST_FILL_RISK",
+        "DAILY_LOSS_LIMIT",
+        "CROSS_MARGIN_USAGE",
+        "EMERGENCY",
+    }:
+        flags.append(item["close_reason"])
     if Decimal(ledger["net_r"]) < -1:
         flags.append("LOSS_OVER_INITIAL_RISK")
-    if (
-        states.count("SUBMITTING") > 1
-        or sum(
-            s == "CLOSING" and i > 0 and states[i - 1] != "CLOSING"
-            for i, s in enumerate(states)
-        )
-        > 1
-    ):
+    if states.count("SUBMITTING") > 1 or len(
+        {a["link"] for a in item.get("close_attempts", [])}
+    ) != len(item.get("close_attempts", [])):
         flags.append("REPEATED_SUBMISSION_STATE")
     return {
         "intent_id": ident,

@@ -8,7 +8,14 @@ from decimal import Decimal
 
 from bybit_agent.agent.comparison import compare_snapshot
 from bybit_agent.domain.trading import Decision
-from bybit_agent.evaluation.experiment import BAR, load, phase, validate_cycle
+from bybit_agent.evaluation.experiment import (
+    BAR,
+    fingerprint,
+    load,
+    phase,
+    validate_cycle,
+)
+from bybit_agent.evaluation.inference import inference
 from bybit_agent.evaluation.quality import (
     decision_quality,
     demo_performance,
@@ -39,6 +46,7 @@ def period_data(path, m, begin, end):
         intents = []
         decisions = []
         reviews = []
+        crossing = []
         for k, status, ms, raw in rows:
             event = {**json.loads(raw), "status": status}
             if k == batch:
@@ -87,6 +95,20 @@ def period_data(path, m, begin, end):
                 ).fetchone()
                 if item:
                     intent = json.loads(item[0])
+                    if int(
+                        datetime.fromisoformat(intent["created"]).timestamp() * 1000
+                    ) >= end or (
+                        intent.get("ledger")
+                        and int(
+                            datetime.fromisoformat(
+                                intent["ledger"]["exit_at"]
+                            ).timestamp()
+                            * 1000
+                        )
+                        >= end
+                    ):
+                        crossing.append(intent["id"])
+                        continue
                     intents.append(intent)
                     reviews.extend(
                         json.loads(r[0])
@@ -96,6 +118,7 @@ def period_data(path, m, begin, end):
                         )
                     )
         demo = demo_performance(con, intents)
+        demo["boundary_excluded"] = len(crossing)
     return batches, events, decisions, audits, checks, demo, reviews
 
 
@@ -166,11 +189,29 @@ def paired_replay(settings, m, batches, decisions, end, client, now_ms, remainin
     missing_winner = False
     for ms, d in decisions:
         batch = batches.get(ms, {})
+        snapshot = load_snapshot(path, d.snapshot_id)
+        if (
+            snapshot.symbol != d.symbol
+            or snapshot.collected_at > d.created_at
+            or int(snapshot.cutoff.timestamp() * 1000) // BAR * BAR != ms
+            or d.model_id != m["version"]["model"]
+            or d.prompt_version not in m["version"]["prompts"]
+        ):
+            raise ValueError("Experiment source, event or version mismatch")
+        if not snapshot.instrument:
+            pending["unverified_instrument"] += 1
+            missing_winner |= batch.get("decision_id") == d.decision_id
+            continue
         selected = batch.get("decision_id") == d.decision_id and bool(
             batch.get("selected_at")
         )
         if selected:
             selected_at = datetime.fromisoformat(batch["selected_at"])
+            if (
+                selected_at >= d.valid_until
+                or int(selected_at.timestamp() * 1000) >= ms + BAR
+            ):
+                raise ValueError("Selection after expiry or candle rollover")
             if selected_at < d.created_at:
                 raise ValueError("Selection precedes publication")
             d = d.model_copy(update={"created_at": selected_at})
@@ -190,6 +231,7 @@ def paired_replay(settings, m, batches, decisions, end, client, now_ms, remainin
             client,
             min(now_ms, end),
             cache_key=cache_key,
+            frozen_market=snapshot.instrument,
             end_at=max(until, paired_end) if selected else paired_end,
         )
         bars = [b for b in bars if b.timestamp_ms + MINUTE <= min(now_ms, end)]
@@ -215,15 +257,19 @@ def paired_replay(settings, m, batches, decisions, end, client, now_ms, remainin
         if len(bars) < horizon:
             pending["incomplete_horizon"] += 1
             continue
-        snapshot = load_snapshot(path, d.snapshot_id)
-        if snapshot.symbol != d.symbol or snapshot.collected_at > d.created_at:
-            raise ValueError("Experiment decision source mismatch")
         ema = snapshot.frames["15m"].trend.price_vs_ema200
 
         def score(action, first=bars[0].open, last=bars[horizon - 1].close):
             return net_move(settings, action, first, last, horizon)
 
         row = {
+            "close_ms": ms,
+            "selected": selected,
+            "symbol": d.symbol,
+            "regime": "aligned"
+            if len({frame.trend.price_vs_ema200 for frame in snapshot.frames.values()})
+            == 1
+            else "mixed",
             "agent": score(d.action),
             "ema": score({"above": "LONG", "below": "SHORT", "at": "WAIT"}[ema]),
         }
@@ -237,6 +283,22 @@ def paired_replay(settings, m, batches, decisions, end, client, now_ms, remainin
     return {
         "paper_selected": metrics(paper, settings.paper.initial_equity),
         "paired_signals": paired_summary(pairs),
+        "selected_signals": paired_summary([p for p in pairs if p["selected"]]),
+        "regimes_exploratory": {
+            r: paired_summary([p for p in pairs if p["regime"] == r])
+            for r in ("aligned", "mixed")
+        },
+        "inference": inference(pairs, m),
+        "selection_count": sum(bool(b.get("selected_at")) for b in batches.values()),
+        "failed_after_selection": sum(
+            bool(b.get("selected_at"))
+            and (
+                b.get("status") != "SELECTED"
+                or b.get("execution", {}).get("state")
+                in {"REJECTED", "UNKNOWN", "RECOVERY_REQUIRED", "EXPIRED", "CANCELLED"}
+            )
+            for b in batches.values()
+        ),
         "previous_runs": dict(comparisons),
         "coverage_gaps": dict(pending),
     }
@@ -261,7 +323,24 @@ def assessment(m, demo, results, finished):
     flags = []
     if not finished:
         flags.append("WINDOW_OPEN")
-    if trades < m["min_trades"]:
+    spec = m.get("inference", {})
+    if not results["implementation_match"]:
+        flags.append("IMPLEMENTATION_CHANGED")
+    if results["inference"]["status"] != "PASS":
+        flags.append("NO_STATISTICAL_SUPPORT")
+    if results["slot_coverage"] < spec.get("min_coverage", 1):
+        flags.append("LOW_SLOT_COVERAGE")
+    if results["valid_fraction"] < spec.get("min_valid_fraction", 1):
+        flags.append("LOW_VALID_FRACTION")
+    if results["coverage_gaps"].get("unverified_instrument"):
+        flags.append("UNVERIFIED_INSTRUMENT")
+    if demo.get("boundary_excluded"):
+        flags.append("DEMO_BOUNDARY_EXCLUDED")
+    if results["failed_after_selection"]:
+        flags.append("EXECUTION_FAILURES")
+    if (demo if m["mode"] == "demo" else results["paper_selected"])["net"] <= 0:
+        flags.append("NONPOSITIVE_NET")
+    if trades < max(m["min_trades"], spec.get("min_closed", 100)):
         flags.append("INSUFFICIENT_TRADES")
     if not results["paired_signals"]["paired_with_ema"]:
         flags.append("NO_PAIRED_BASELINE")
@@ -286,6 +365,13 @@ def assessment(m, demo, results, finished):
                 "PROTECTION_UNVERIFIED",
                 "REPEATED_SUBMISSION_STATE",
                 "MISSING_PROTECTION",
+                "LEDGER_UNVERIFIED",
+                "RECOVERY_OBSERVED",
+                "LOSS_OVER_INITIAL_RISK",
+                "POST_FILL_RISK",
+                "DAILY_LOSS_LIMIT",
+                "CROSS_MARGIN_USAGE",
+                "EMERGENCY",
             )
             if alerts[f]
         )
@@ -321,12 +407,32 @@ def experiment_report(
             for key, value in m["version"]["settings"].items()
         }
     )
+    current = fingerprint(scoped)
     report = {
         "manifest": m,
         "phase": phase(m, now_ms),
         "as_of": datetime.fromtimestamp(now_ms / 1000, UTC).isoformat(),
     }
-    remaining = [compare]
+    # One global request budget. Prefer the less represented period on odd requests.
+    budgets = {"holdout": 0, "forward": 0}
+    if compare:
+        if now_ms < m["forward_ms"]:
+            budgets["holdout"] = compare
+        else:
+            with database(settings.storage.database_path) as con:
+                covered = Counter(
+                    "holdout" if stamp < m["forward_ms"] else "forward"
+                    for (stamp,) in con.execute(
+                        """SELECT e.close_ms FROM events e JOIN experiment_results r
+                       ON json_extract(e.payload,'$.decision_id')=r.decision_id
+                       WHERE r.name=? AND json_extract(e.payload,'$.experiment')=r.name
+                       AND e.kind IN ('entry','preview')""",
+                        (name,),
+                    )
+                )
+            for _ in range(compare):
+                target = min(budgets, key=lambda k: covered[k] + budgets[k])
+                budgets[target] += 1
     for label, begin, end in (
         ("holdout", m["start_ms"], m["forward_ms"]),
         ("forward", m["forward_ms"], m["end_ms"]),
@@ -334,11 +440,37 @@ def experiment_report(
         batches, events, decisions, audits, checks, demo, reviews = period_data(
             settings.storage.database_path, m, begin, min(end, now_ms + 1)
         )
+        remaining = [budgets[label]]
         results = paired_replay(
             scoped, m, batches, decisions, end, client, now_ms, remaining
         )
+        results["implementation_match"] = all(
+            current[k] == m["version"][k] for k in ("implementation", "prompts", "lock")
+        )
+        if label == "holdout":
+            budgets["forward"] += remaining[0]
+        slots = max(0, (min(now_ms + BAR, end) - begin) // BAR)
+        completed = sum(b["status"] in {"WAIT", "SELECTED"} for b in batches.values())
+        busy = set()
+        for trade in demo["trades"]:
+            opened = int(
+                datetime.fromisoformat(trade["ledger"]["opened_at"]).timestamp() * 1000
+            )
+            closed = int(
+                datetime.fromisoformat(trade["ledger"]["exit_at"]).timestamp() * 1000
+            )
+            busy.update(
+                range(max(begin, (opened // BAR + 1) * BAR), min(closed, end), BAR)
+            )
+        results["busy_slots"] = len(busy - set(batches))
+        results["raw_slot_coverage"] = completed / max(1, slots)
+        results["slot_coverage"] = completed / max(1, slots - results["busy_slots"])
+        results["valid_fraction"] = len(decisions) / max(1, len(events))
+        results["previous_comparison"] = (
+            "RETROSPECTIVE_ONLY" if m.get("previous_model") else None
+        )
         report[label] = {
-            "window_elapsed_slots": max(0, (min(now_ms + BAR, end) - begin) // BAR),
+            "window_elapsed_slots": slots,
             "cycles": dict(Counter(b["status"] for b in batches.values())),
             "candidate_status": dict(Counter(e["status"] for e in events)),
             "failures": dict(

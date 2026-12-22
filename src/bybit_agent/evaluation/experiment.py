@@ -32,6 +32,8 @@ class Plan(Model):
     min_trades: int = Field(ge=1, le=1_000_000)
     previous_model: str | None = Field(default=None, min_length=1, max_length=200)
     horizon_minutes: int = Field(default=60, ge=1, le=1440)
+    trials: int = Field(default=1, ge=1, le=20)
+    min_effect_bps: float = Field(default=0, ge=0, le=1000)
 
 
 def digest(data):
@@ -89,6 +91,19 @@ def register(settings, plan: Plan, now_ms=None):
         "end_ms": split + plan.forward_days * DAY,
         "version": fingerprint(settings),
         "baseline": "EMA200_15M",
+        "inference": {
+            "method": "paired_circular_day_blocks_v1",
+            "days_per_block": 2,
+            "min_days": 30,
+            "replicates": 10000,
+            "seed": 817,
+            "family_alpha": 0.05,
+            "tests": 4 * plan.trials,
+            "primary": "all_signals_minus_ema200_and_flat",
+            "min_coverage": 0.90,
+            "min_valid_fraction": 0.90,
+            "min_closed": 100,
+        },
         "criteria": {
             "duplicate_submissions": 0,
             "unresolved_positions": 0,
