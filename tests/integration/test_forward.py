@@ -171,6 +171,19 @@ def save_signal(settings, close_ms, ident, *, winner=True, tag="test"):
     )
     snap = Snapshot(
         symbol=SYMBOL,
+        instrument=Instrument(
+            symbol=SYMBOL,
+            contract_size=1,
+            tick=".01",
+            step=".01",
+            minimum=".01",
+            min_notional=1,
+            maximum=100,
+            max_leverage=100,
+            min_leverage=1,
+            leverage_step=1,
+            tiers=[(10000, 100)],
+        ),
         cutoff=when,
         collected_at=when + timedelta(seconds=1),
         frames={tf: frame for tf in ("15m", "1h", "4h")},
@@ -192,7 +205,7 @@ def save_signal(settings, close_ms, ident, *, winner=True, tag="test"):
         invalidation_description="Batal",
         evidence_ids=["e"],
         model_id="current",
-        prompt_version="entry_scan_v2",
+        prompt_version="entry_scan_v3",
         analysis_only=True,
         schema_version=1,
     )
