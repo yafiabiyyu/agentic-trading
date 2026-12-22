@@ -39,6 +39,12 @@ class RiskSettings(Model):
     max_notional_equity_fraction: float = Field(default=0.5, gt=0, le=1)
     daily_loss_equity_fraction: float = Field(default=0.01, gt=0, le=0.05)
     max_positions: Literal[1] = 1
+    max_im_rate: Decimal = Field(default=Decimal("0.5"), gt=0, lt=1)
+    max_mm_rate: Decimal = Field(default=Decimal("0.3"), gt=0, lt=1)
+    max_mark_deviation_bps: Decimal = Field(default=Decimal(50), gt=0, le=500)
+    min_stop_bps: Decimal = Field(default=Decimal(10), gt=0, le=1000)
+    gap_stress_bps: Decimal = Field(default=Decimal(50), ge=0, le=1000)
+    stress_equity_fraction: Decimal = Field(default=Decimal("0.005"), gt=0, le=0.05)
     min_reward_risk: Decimal = Field(default=Decimal("1.2"), gt=0)
     max_spread_bps: Decimal = Field(default=Decimal(10), gt=0)
     fee_bps: Decimal = Field(default=Decimal(6), ge=0, lt=1000)
@@ -81,14 +87,28 @@ class ScheduleSettings(Model):
 
 class ExecutionSettings(Model):
     demo_enabled: bool = False
+    private_stream: bool = True
+    max_close_attempts: int = Field(default=3, ge=1, le=5)
+    max_signal_age_seconds: int = Field(default=180, ge=10, le=899)
+    max_heartbeat_age_seconds: int = Field(default=45, ge=10, le=300)
     entry_order_type: Literal["market"] = "market"
     pending_poll_seconds: int = Field(default=2, gt=0)
     position_poll_seconds: int = Field(default=5, gt=0)
-    protection_deadline_seconds: int = Field(default=10, gt=0)
+    protection_deadline_seconds: int = Field(default=10, ge=3, le=60)
+
+
+def default_database():
+    # Existing workspaces retain their journal. New installs default outside the repository.
+    legacy = Path("data/demo.sqlite3")
+    return (
+        legacy
+        if legacy.is_file()
+        else Path.home() / ".bybit-demo-agent" / "demo.sqlite3"
+    )
 
 
 class StorageSettings(Model):
-    database_path: Path = Path("data/demo.sqlite3")
+    database_path: Path = Field(default_factory=default_database)
 
 
 class Settings(BaseSettings):

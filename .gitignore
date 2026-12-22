@@ -63,7 +63,11 @@ db.sqlite3
 db.sqlite3-journal
 db.sqlite3-wal
 db.sqlite3-shm
-/data/*.sqlite3*
+*.sqlite3*
+*.db
+*.db-shm
+*.db-wal
+*.db-journal
 
 # Flask stuff:
 instance/

@@ -23,6 +23,12 @@ per_trade_equity_fraction = 0.0025
 max_notional_equity_fraction = 0.5
 daily_loss_equity_fraction = 0.01
 max_positions = 1
+max_im_rate = 0.50
+max_mm_rate = 0.30
+min_stop_bps = 10
+max_mark_deviation_bps = 50
+gap_stress_bps = 50
+stress_equity_fraction = 0.005
 min_reward_risk = 1.2
 max_spread_bps = 10
 fee_bps = 6
@@ -52,10 +58,15 @@ min_range_pct = 1
 
 [execution]
 demo_enabled = false
+private_stream = true
+max_close_attempts = 3
+max_signal_age_seconds = 180
+max_heartbeat_age_seconds = 45
 entry_order_type = "market"
 pending_poll_seconds = 2
 position_poll_seconds = 5
 protection_deadline_seconds = 10
 
 [storage]
-database_path = "data/demo.sqlite3"
+# Gunakan jurnal lama bila ada, atau direktori lokal pengguna pada instalasi baru.
+# database_path = "C:/TradingLocal/demo.sqlite3"
