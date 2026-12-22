@@ -121,9 +121,9 @@ def test_review_uses_same_frozen_evidence_for_single_correction(
                 "action": "CLOSE",
                 "thesis_status": "INVALID",
                 "reason_summary": "Dukungan melemah.",
-                "evidence_ids": [
-                    trend["evidence_id"] if fixed and len(seen) == 2 else "unknown"
-                ],
+                "evidence_ids": [e["evidence_id"] for e in data["evidence"].values()]
+                if fixed and len(seen) == 2
+                else ["unknown"],
                 "ema_checks": trend["data"]["ema_checks"],
             },
         )
@@ -324,9 +324,7 @@ def test_scan_prefetch_and_safe_gateway_errors(tmp_path, scenario):
                 503 if scenario == "server" else 400,
                 json={"error": {"message": "sensitive-body"}},
             )
-        proposal_json = proposal(
-            "SHORT", [evidence["get_trend_context"]["evidence_id"]]
-        )
+        proposal_json = proposal("SHORT", [e["evidence_id"] for e in evidence.values()])
         return httpx.Response(
             200,
             json={
@@ -372,7 +370,7 @@ def test_scan_prefetch_and_safe_gateway_errors(tmp_path, scenario):
     if scenario in {"unsupported", "success"}:
         result = asyncio.run(run())
         assert result["decision"]["action"] == "SHORT"
-        assert result["decision"]["prompt_version"] == "entry_scan_v2"
+        assert result["decision"]["prompt_version"] == "entry_scan_v3"
         assert requests[0]["response_format"] == {"type": "json_object"}
         if scenario == "unsupported":
             assert "response_format" not in requests[-1]
@@ -398,7 +396,7 @@ def test_scan_prefetch_and_safe_gateway_errors(tmp_path, scenario):
         audit = json.loads(raw)
         assert len(audit["tool_calls"]) == 3
         assert len(audit["provider_requests"]) == len(requests)
-        assert audit["prompt_version"] == "entry_scan_v2"
+        assert audit["prompt_version"] == "entry_scan_v3"
         assert con.execute("SELECT count(*) FROM decisions").fetchone()[0] == int(
             scenario in {"success", "unsupported"}
         )

@@ -174,7 +174,11 @@ def test_tools_frozen_bounded_and_no_future_history(tmp_path):
 def test_account_state_and_forming_rejection(tmp_path):
     path = tmp_path / "demo.db"
     snapshot = snapshot_at()
-    snapshot.account_state = {"read_only": True, "active_positions": 0}
+    snapshot.account_state = {
+        "read_only": True,
+        "active_positions": 0,
+        "observed_at": snapshot.cutoff.isoformat(),
+    }
     sid = save_snapshot(path, snapshot)
     assert (
         SnapshotTools(path, sid).get_account_state()["data"]["state"]
