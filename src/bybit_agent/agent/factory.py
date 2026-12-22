@@ -16,8 +16,8 @@ from bybit_agent.agent.tools import SnapshotTools
 from bybit_agent.config import Settings
 
 PROMPT_VERSION = "entry_v3"
-SCAN_VERSION = "entry_scan_v2"
-REVIEW_VERSION = "review_v3"
+SCAN_VERSION = "entry_scan_v3"
+REVIEW_VERSION = "review_v4"
 RANKING_VERSION = "ranking_v1"
 
 

@@ -25,16 +25,45 @@ async def compare_snapshot(settings, sid, model_id):
     with quiet_provider_logs():
         try:
             agent = build_agent(scoped, tools, prefetched=True)
-            output = await asyncio.wait_for(
-                agent.arun(message, stream=False), settings.analysis.timeout_seconds
-            )
-            validated = validate_proposal(output, tools)
+            from pydantic import ValidationError
+
+            from bybit_agent.agent.analysis import AnalysisError
+
+            costs = {}
+            async with asyncio.timeout(settings.analysis.timeout_seconds):
+                for attempt in range(2):
+                    output = await agent.arun(message, stream=False)
+                    for k, v in usage(output).items():
+                        costs[k] = costs.get(k, 0) + v
+                    try:
+                        validated = validate_proposal(output, tools, prefetched=True)
+                        break
+                    except (ValidationError, AnalysisError) as exc:
+                        if attempt or (
+                            isinstance(exc, AnalysisError)
+                            and str(exc)
+                            not in {
+                                "UNKNOWN_EVIDENCE",
+                                "INCOMPLETE_EVIDENCE",
+                                "MISSING_TREND_EVIDENCE",
+                                "EMA_COMPARISON_MISMATCH",
+                                "ENTRY_QUOTE_MISMATCH",
+                            }
+                        ):
+                            raise
+                        message = json.dumps(
+                            {
+                                **json.loads(message),
+                                "correction": "Return complete JSON. Copy all IDs, EMA checks and observed entry quote exactly.",
+                            }
+                        )
             return {
                 "status": "SUCCEEDED",
                 "model": model_id,
                 "snapshot_id": sid,
                 "proposal": validated.model_dump(mode="json"),
-                "usage": usage(output),
+                "usage": costs,
+                "correction": bool(attempt),
             }
         except Exception as exc:  # noqa: BLE001 - sanitized comparison failure, never substitute WAIT
             return {

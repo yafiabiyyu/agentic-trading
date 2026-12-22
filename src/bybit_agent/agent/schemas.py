@@ -2,7 +2,7 @@ import re
 from typing import Annotated, Literal
 from unicodedata import normalize
 
-from pydantic import AfterValidator, Field, PrivateAttr
+from pydantic import AfterValidator, Field, PrivateAttr, model_validator
 
 from bybit_agent.agent.facts import EmaChecks
 from bybit_agent.config import Model
@@ -49,6 +49,14 @@ class PositionReview(Model):
     ema_checks: EmaChecks
     reason_summary: QualitativeText = Field(min_length=1, max_length=1000)
     evidence_ids: list[str] = Field(min_length=1, max_length=8)
+
+    @model_validator(mode="after")
+    def consistent(self):
+        if self.thesis_status == "INVALID" and self.action != "CLOSE":
+            raise ValueError("Invalidated thesis requires CLOSE")
+        if len(set(self.evidence_ids)) != len(self.evidence_ids):
+            raise ValueError("Duplicate review evidence")
+        return self
 
 
 class OpportunityRanking(Model):

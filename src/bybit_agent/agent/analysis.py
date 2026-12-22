@@ -84,7 +84,9 @@ def validation_details(exc: ValidationError) -> list[dict]:
     ]
 
 
-def validate_proposal(output, tools: SnapshotTools, schema=EntryDecision):
+def validate_proposal(
+    output, tools: SnapshotTools, schema=EntryDecision, *, prefetched=False
+):
     if getattr(output, "status", "COMPLETED") != "COMPLETED":
         raise AnalysisError("PROVIDER_RUN_INCOMPLETE")
     calls = tools.calls
@@ -118,6 +120,22 @@ def validate_proposal(output, tools: SnapshotTools, schema=EntryDecision):
         raise AnalysisError("MISSING_TREND_EVIDENCE")
     if proposal.ema_checks != tools.facts.ema_checks:
         raise AnalysisError("EMA_COMPARISON_MISMATCH")
+    if prefetched:
+        if len(proposal.evidence_ids) != len(calls) or set(proposal.evidence_ids) != {
+            c["result"]["evidence_id"] for c in calls
+        }:
+            raise AnalysisError("INCOMPLETE_EVIDENCE")
+        quote = next(
+            (c["result"]["data"] for c in calls if c["tool"] == "get_market_context"),
+            None,
+        )
+        if quote and proposal.action in ("LONG", "SHORT"):
+            from decimal import Decimal
+
+            if proposal.entry_reference != Decimal(
+                quote["ask" if proposal.action == "LONG" else "bid"]
+            ):
+                raise AnalysisError("ENTRY_QUOTE_MISMATCH")
     return proposal
 
 
@@ -172,11 +190,17 @@ async def analyze_snapshot(
         or started_at >= valid_until
     ):
         raise AnalysisError("Snapshot stale or from the future; collect a new snapshot")
+    if (
+        snapshot.market_context
+        and (snapshot.cutoff - snapshot.market_context.observed_at).total_seconds()
+        > settings.analysis.max_quote_age_seconds
+    ):
+        raise AnalysisError("STALE_SNAPSHOT_QUOTE")
     if set(snapshot.frames) != {"15m", "1h", "4h"}:
         raise AnalysisError("Analysis requires complete 15m/1h/4h snapshot")
     run_id = str(uuid4())
     tools = SnapshotTools(path, snapshot_id, max_calls=settings.analysis.max_tool_calls)
-    config_json = settings.model_dump_json()
+    config_json = settings.model_dump_json(exclude={"llm_base_url", "storage"})
     prompt_version = SCAN_VERSION if prefetch else PROMPT_VERSION
     audit = {
         "verified_facts": tools.facts.model_dump(mode="json"),
@@ -187,7 +211,10 @@ async def analyze_snapshot(
         "model_id": settings.llm_model_id,
         "prompt_version": prompt_version,
         "prompt_hash": hashlib.sha256(prompt_text(prompt_version).encode()).hexdigest(),
-        "config_hash": hashlib.sha256(config_json.encode()).hexdigest(),
+        "endpoint_hash": hashlib.sha256(
+            (settings.llm_base_url or "").encode()
+        ).hexdigest(),
+        "config_hash": hashlib.sha256(settings.model_dump_json().encode()).hexdigest(),
         "config": json.loads(config_json),
         "packages": {
             name: version(name) for name in ("agno", "openai", "ccxt", "pydantic")
@@ -254,7 +281,7 @@ async def analyze_snapshot(
                     )
                     audit.update(provider_details(agent, output))
                 try:
-                    proposal = validate_proposal(output, tools)
+                    proposal = validate_proposal(output, tools, prefetched=prefetch)
                     audit["attempts"].append(
                         {"attempt": attempt + 1, "status": "VALID"}
                     )
@@ -262,6 +289,8 @@ async def analyze_snapshot(
                 except (ValidationError, AnalysisError) as exc:
                     repairable = isinstance(exc, ValidationError) or str(exc) in {
                         "UNKNOWN_EVIDENCE",
+                        "INCOMPLETE_EVIDENCE",
+                        "ENTRY_QUOTE_MISMATCH",
                         "MISSING_TREND_EVIDENCE",
                         "EMA_COMPARISON_MISMATCH",
                     }
@@ -289,6 +318,9 @@ async def analyze_snapshot(
                                 c["result"]["evidence_id"] for c in tools.calls
                             ],
                             "frozen_tool_results": tools.calls,
+                            "citation_policy": "Cite every supplied ID once and copy exact ask/bid if provided"
+                            if prefetch
+                            else "Cite trend evidence",
                             "rules": "Return action first. Reassess using expected_ema_checks and copy it into ema_checks. Cite the trend evidence ID. LONG/SHORT require entry, stop, target, holding time. WAIT requires null plan fields. Choose based on evidence; failure does not imply WAIT.",
                             "prose": (
                                 "Each text field must be one short Indonesian sentence. "

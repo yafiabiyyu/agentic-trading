@@ -39,24 +39,51 @@ def review_position(settings, item):
         reader = DemoReader(settings)
         reader.last_quote = reader.market_quote()
         snap = collect_snapshot(reader, path)
+        if (
+            "review_close_ms" in item
+            and int(snap.cutoff.timestamp() * 1000) // 900000 * 900000
+            != item["review_close_ms"]
+        ):
+            raise ValueError("Review candle changed")
+        if (
+            snap.market_context
+            and (snap.cutoff - snap.market_context.observed_at).total_seconds()
+            > settings.analysis.max_quote_age_seconds
+        ):
+            raise ValueError("Review quote stale")
         if snap.symbol != item["symbol"]:
             raise ValueError("Review symbol mismatch")
         sid = save_snapshot(path, snap)
         expiry = snap.cutoff + timedelta(seconds=settings.analysis.plan_ttl_seconds)
         with database(path) as con:
             history = [
-                json.loads(row[0]).get("review")
+                {
+                    key: json.loads(row[0])["review"][key]
+                    for key in ("action", "thesis_status")
+                }
                 for row in con.execute(
-                    "SELECT payload FROM position_reviews WHERE intent_id=? ORDER BY rowid DESC LIMIT 3",
-                    (item["id"],),
+                    """SELECT payload FROM position_reviews WHERE intent_id=?
+                        AND json_extract(payload,'$.status')='SUCCEEDED'
+                        AND json_extract(payload,'$.created_at')<=?
+                        ORDER BY json_extract(payload,'$.created_at') DESC LIMIT 3""",
+                    (item["id"], snap.cutoff.astimezone(UTC).isoformat()),
                 )
             ]
         tools = SnapshotTools(path, sid, settings.analysis.max_tool_calls)
         with quiet_provider_logs():
             agent = build_agent(settings, tools, review=True, prefetched=True)
             request = {
-                "original_decision": item["original"],
-                "quantity": item["filled"],
+                "original_decision": {
+                    k: item["original"].get(k)
+                    for k in (
+                        "action",
+                        "entry_reference",
+                        "max_holding_until",
+                        "thesis_summary",
+                        "invalidation_description",
+                    )
+                },
+                "actual_entry_vwap": item.get("actual", {}).get("vwap"),
                 "protection": {k: item["risk"][k] for k in ("stop", "target")},
                 "recent_reviews": history,
                 "snapshot_id": sid,
@@ -76,20 +103,23 @@ def review_position(settings, item):
                         for key, value in usage(output).items():
                             result["usage"][key] = result["usage"].get(key, 0) + value
                         try:
-                            return validate_proposal(output, tools, PositionReview)
+                            return validate_proposal(
+                                output, tools, PositionReview, prefetched=True
+                            )
                         except (ValidationError, AnalysisError) as exc:
                             if attempt or (
                                 isinstance(exc, AnalysisError)
                                 and str(exc)
                                 not in {
                                     "UNKNOWN_EVIDENCE",
+                                    "INCOMPLETE_EVIDENCE",
                                     "MISSING_TREND_EVIDENCE",
                                     "EMA_COMPARISON_MISMATCH",
                                 }
                             ):
                                 raise
                             request["correction"] = {
-                                "task": "Return complete PositionReview JSON. Copy the supplied ema_checks and cite the trend ID. Indonesian words only in reason_summary.",
+                                "task": "Return complete PositionReview JSON. Copy the supplied ema_checks and cite all supplied evidence IDs exactly once. Indonesian words only in reason_summary.",
                                 "ema_checks": tools.facts.ema_checks.model_dump(),
                                 "trend_id": request["evidence"]["get_trend_context"][
                                     "evidence_id"
