@@ -8,6 +8,7 @@ from decimal import Decimal
 
 from bybit_agent.domain.models import Candle
 from bybit_agent.domain.trading import Decision, Instrument
+from bybit_agent.evaluation.quality import demo_performance, quality_report
 from bybit_agent.evaluation.simulator import MINUTE, simulate, window
 from bybit_agent.exchange.bybit_ccxt import BybitReader
 from bybit_agent.market.universe import instrument
@@ -48,14 +49,17 @@ def fetch_minutes(client, symbol, start_ms, until_ms):
     return bars
 
 
-def inputs(path, settings, d, client, now_ms):
+def inputs(path, settings, d, client, now_ms, *, cache_key=None, end_at=None):
     start, end = window(d, settings)
+    key = cache_key or d.decision_id
+    if end_at is not None:
+        end = end_at
     since = int(start.timestamp() * 1000)
     until = int(end.timestamp() * 1000)
     with database(path) as con:
         row = con.execute(
             "SELECT payload FROM evaluation_inputs WHERE decision_id=?",
-            (d.decision_id,),
+            (key,),
         ).fetchone()
     cached = json.loads(row[0]) if row else None
     bars = [Candle.model_validate(b) for b in cached["bars"]] if cached else []
@@ -76,9 +80,54 @@ def inputs(path, settings, d, client, now_ms):
                     """INSERT INTO evaluation_inputs VALUES(?,?) ON CONFLICT(decision_id)
                 DO UPDATE SET payload=excluded.payload WHERE
                 json_array_length(excluded.payload,'$.bars')>json_array_length(payload,'$.bars')""",
-                    (d.decision_id, encode(payload)),
+                    (key, encode(payload)),
                 )
     return market, bars
+
+
+class Portfolio:
+    """Carry realized PnL and occupancy forward without looking past each entry."""
+
+    def __init__(self, settings):
+        self.settings = settings
+        self.equity = settings.paper.initial_equity
+        self.day = None
+        self.active_until = None
+        self.pending_pnl = Decimal(0)
+
+    def advance(self, day):
+        if self.day != day:
+            self.day = day
+            self.opening = self.equity
+            self.blocked = False
+
+    def apply(self, d, market, bars):
+        start, _ = window(d, self.settings)
+        if self.active_until and self.active_until <= start:
+            self.advance(self.active_until.date())
+            self.equity += self.pending_pnl
+            self.active_until = None
+            self.blocked |= self.equity <= self.opening * (
+                1 - Decimal(str(self.settings.risk.daily_loss_equity_fraction))
+            )
+        self.advance(start.date())
+        result = simulate(
+            self.settings,
+            d,
+            market,
+            bars,
+            self.equity,
+            bool(self.active_until),
+            self.blocked,
+        )
+        if result["status"] == "GAP":
+            raise ValueError("Gap in evaluation data")
+        if result["status"] in ("OPEN", "CLOSED"):
+            self.active_until = datetime.fromisoformat(
+                result.get("exit_at", result["end"])
+            )
+            self.pending_pnl = result.get("net", Decimal(0))
+        return result
 
 
 def replay(settings, symbol=None, offline=False, client=None):
@@ -98,10 +147,7 @@ def replay(settings, symbol=None, offline=False, client=None):
         client = client or BybitReader(settings).client
         client.load_markets()
     now_ms = client.fetch_time() if client else None
-    equity = settings.paper.initial_equity
-    day = None
-    active_until = None
-    pending_pnl = Decimal(0)
+    portfolio = Portfolio(settings)
     results = []
     for raw, audit in rows:
         d = Decision.model_validate_json(raw)
@@ -112,29 +158,7 @@ def replay(settings, symbol=None, offline=False, client=None):
         market, bars = inputs(path, settings, d, client, now_ms)
         if not market:
             raise ValueError("No cached evaluation inputs. Run evaluate online first")
-        start, _ = window(d, settings)
-        if active_until and active_until <= start:
-            if day != active_until.date():
-                day = active_until.date()
-                opening = equity
-                blocked = False
-            equity += pending_pnl
-            active_until = None
-            blocked |= equity <= opening * (
-                1 - Decimal(str(settings.risk.daily_loss_equity_fraction))
-            )
-        if day != start.date():
-            day = start.date()
-            opening = equity
-            blocked = False
-        result = simulate(
-            settings, d, market, bars, equity, bool(active_until), blocked
-        )
-        if result["status"] == "GAP":
-            raise ValueError("Gap in evaluation data")
-        if result["status"] in ("OPEN", "CLOSED"):
-            active_until = datetime.fromisoformat(result.get("exit_at", result["end"]))
-            pending_pnl = result.get("net", Decimal(0))
+        result = portfolio.apply(d, market, bars)
         frame = snap.frames["15m"]
         bias = frame.trend.price_vs_ema200
         result.update(
@@ -230,12 +254,15 @@ def report(settings, symbol=None):
                 (symbol, symbol),
             )
         ]
+        actual = demo_performance(con, demo)
     groups = defaultdict(list)
     for r in rows:
         groups[(r["model"], r["prompt"], r["prompt_hash"], r["config_hash"])].append(r)
     return {
         "experiment": key,
         "parameters": params,
+        "decision_quality": quality_report(settings, symbol),
+        "demo_performance": actual,
         "all_analysis_runs": counts,
         "all_run_metrics": dict(
             zip(
