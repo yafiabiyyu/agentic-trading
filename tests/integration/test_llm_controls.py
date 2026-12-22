@@ -2,7 +2,8 @@
 
 import asyncio
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from types import SimpleNamespace
 
 import httpx
@@ -15,7 +16,7 @@ from bybit_agent.agent.factory import EvidenceFirstChat, build_agent
 from bybit_agent.agent.facts import EmaChecks
 from bybit_agent.agent.ranking import Opportunity, rank_opportunities
 from bybit_agent.config import Settings
-from bybit_agent.storage.database import database
+from bybit_agent.storage.database import database, load_snapshot, save_snapshot
 from bybit_agent.storage.operations import add_llm_usage, llm_usage
 
 
@@ -408,3 +409,189 @@ def test_complete_rejects_exhausted_remaining_budget():
         asyncio.run(
             complete(NeverCalled(), "message", remaining=lambda: 0.0, retries=2)
         )
+
+
+def test_scan_context_carries_htf_candles_and_recent_decisions(tmp_path):
+    from test_storage_tools import snapshot_at
+
+    from bybit_agent.agent.analysis import scan_request
+    from bybit_agent.agent.tools import SnapshotTools
+    from bybit_agent.domain.trading import Quote
+    from bybit_agent.storage.database import load_snapshot, save_decision, save_snapshot
+
+    path = tmp_path / "context.db"
+    prior = snapshot_at(snapshot_at().cutoff - timedelta(days=1))
+    prior_id = save_snapshot(path, prior)
+    save_decision(path, "past", prior_id, {"action": "WAIT"}, prior.collected_at)
+    current = snapshot_at()
+    current_id = save_snapshot(path, current)
+    snap = load_snapshot(path, current_id)
+    snap.market_context = Quote(bid=100, ask=101, mark=100, observed_at=snap.cutoff)
+    current_id = save_snapshot(path, snap)
+    snap = load_snapshot(path, current_id)
+    tools = SnapshotTools(path, current_id, 7)
+    evidence = scan_request(snap, current_id, tools)["evidence"]
+    assert set(evidence) == {
+        "get_trend_context",
+        "get_candles_15m",
+        "get_candles_1h",
+        "get_candles_4h",
+        "get_indicators",
+        "get_recent_decisions",
+        "get_market_context",
+    }
+    assert len(evidence["get_candles_15m"]["data"]["candles"]) == 50
+    assert len(evidence["get_candles_1h"]["data"]["candles"]) == 20
+    assert len(evidence["get_candles_4h"]["data"]["candles"]) == 20
+    history = evidence["get_recent_decisions"]["data"]["decisions"]
+    assert [row["decision_id"] for row in history] == ["past"]
+    assert len(tools.calls) == 7
+
+
+def test_prefetch_rejects_insufficient_tool_budget(tmp_path):
+    from bybit_agent.domain.trading import Quote
+
+    settings, sid = setup_run(tmp_path)
+    path = settings.storage.database_path
+    snap = load_snapshot(path, sid)
+    snap.market_context = Quote(bid=100, ask=101, mark=100, observed_at=snap.cutoff)
+    sid = save_snapshot(path, snap)
+    settings.analysis.max_tool_calls = 6
+    with pytest.raises(AnalysisError) as error:
+        asyncio.run(
+            analyze_snapshot(
+                settings,
+                sid,
+                prefetch=True,
+                agent_factory=lambda *a, **k: pytest.fail("model must not be called"),
+            )
+        )
+    assert error.value.error_code == "INSUFFICIENT_TOOL_BUDGET"
+
+
+def test_experiment_requires_full_prefetch_tool_budget(tmp_path):
+    from bybit_agent.evaluation.experiment import Plan, register
+
+    settings = Settings(
+        _env_file=None,
+        llm_provider="openai",
+        llm_model_id="model",
+        llm_api_key="secret",
+        storage={"database_path": tmp_path / "experiment.db"},
+        analysis={"max_tool_calls": 6},
+    )
+    plan = Plan(
+        name="budget", mode="preview", holdout_days=1, forward_days=1, min_trades=1
+    )
+    with pytest.raises(ValueError, match="snapshot tools"):
+        register(settings, plan, now_ms=1)
+    settings.analysis.max_tool_calls = 7
+    assert register(settings, plan, now_ms=1)["name"] == "budget"
+
+
+def test_position_context_reports_short_exit_and_time(tmp_path):
+    from bybit_agent.agent.review import position_context
+    from bybit_agent.domain.models import Snapshot
+    from bybit_agent.domain.trading import Quote
+
+    cutoff = datetime(2026, 1, 10, 12, 0, tzinfo=UTC)
+    snap = Snapshot.model_construct(
+        symbol="BTC/USDT:USDT",
+        cutoff=cutoff,
+        collected_at=cutoff,
+        frames={},
+        market_context=Quote(bid=100, ask=97, mark=98, observed_at=cutoff),
+    )
+    item = {
+        "side": "Sell",
+        "actual": {"vwap": "100"},
+        "created": (cutoff - timedelta(minutes=5)).isoformat(),
+        "holding": (cutoff + timedelta(minutes=25)).isoformat(),
+        "original": {"action": "SHORT"},
+    }
+    context = position_context(item, snap)
+    assert context["side"] == "Sell"
+    assert context["exit_price"] == "97"
+    assert Decimal(context["unrealized_pnl_pct"]) == Decimal(3)
+    assert context["elapsed_minutes"] == 5.0
+    assert context["remaining_minutes"] == 25.0
+
+
+def test_review_context_carries_holding_pnl_and_review_reasons(tmp_path, monkeypatch):
+    from bybit_agent.agent import review
+    from bybit_agent.domain.trading import Quote
+    from bybit_agent.storage.database import load_snapshot
+
+    settings, sid = setup_run(tmp_path)
+    path = settings.storage.database_path
+    snap = load_snapshot(path, sid)
+    snap.market_context = Quote(bid=102, ask=103, mark=102, observed_at=snap.cutoff)
+    reader = SimpleNamespace(market_quote=lambda: snap.market_context)
+    monkeypatch.setattr(review, "DemoReader", lambda s: reader)
+    monkeypatch.setattr(review, "collect_snapshot", lambda r, p: snap)
+    item = {
+        "id": "intent",
+        "decision_id": "original",
+        "symbol": snap.symbol,
+        "side": "Buy",
+        "created": (snap.cutoff - timedelta(minutes=5)).isoformat(),
+        "holding": (snap.cutoff + timedelta(minutes=25)).isoformat(),
+        "original": {
+            "action": "LONG",
+            "thesis_summary": "Uji",
+            "invalidation_description": "Batal",
+        },
+        "actual": {"vwap": "100"},
+        "risk": {"stop": "98", "target": "104"},
+    }
+    seen = []
+
+    async def generate(message, stream):
+        data = json.loads(message)
+        seen.append(data)
+        trend = data["evidence"]["get_trend_context"]
+        return SimpleNamespace(
+            status="COMPLETED",
+            content={
+                "action": "HOLD",
+                "thesis_status": "VALID",
+                "reason_summary": "Tren masih searah.",
+                "evidence_ids": [e["evidence_id"] for e in data["evidence"].values()],
+                "ema_checks": trend["data"]["ema_checks"],
+            },
+        )
+
+    monkeypatch.setattr(
+        review, "build_agent", lambda *a, **kw: SimpleNamespace(arun=generate)
+    )
+    prior = {
+        "status": "SUCCEEDED",
+        "created_at": (snap.cutoff - timedelta(minutes=15)).isoformat(),
+        "review": {
+            "action": "HOLD",
+            "thesis_status": "VALID",
+            "reason_summary": "Konsolidasi.",
+        },
+    }
+    with database(path) as con:
+        con.execute(
+            "INSERT INTO position_reviews VALUES(?,?,?,?)",
+            ("prior-review", "intent", sid, json.dumps(prior)),
+        )
+    result = review.review_position(settings, item)
+    assert result["status"] == "SUCCEEDED"
+    assert result["prompt"] == "review_v5"
+    assert result["review"]["action"] == "HOLD"
+    context = seen[0]["position_context"]
+    assert context["side"] == "Buy"
+    assert context["exit_price"] == "102"
+    assert Decimal(context["unrealized_pnl_pct"]) == Decimal(2)
+    assert context["elapsed_minutes"] == 5.0
+    assert context["remaining_minutes"] == 25.0
+    assert seen[0]["recent_reviews"] == [
+        {
+            "action": "HOLD",
+            "thesis_status": "VALID",
+            "reason_summary": "Konsolidasi.",
+        }
+    ]

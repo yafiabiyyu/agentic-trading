@@ -131,8 +131,10 @@ atau tanpa ketiga timeframe. Penolakan awal terjadi sebelum analysis_runs dibuat
 Setelah lolos, aplikasi membuat run ID, bind tools, lalu menyimpan status RUNNING.
 
 Agno memakai EvidenceFirstChat/OpenAILike melalui Chat Completions OmniRoute.
-Pada `run-demo --scan`, aplikasi secara default menyiapkan bukti tren, 20 candle
-15m, indikator 15m dan konteks harga serta funding sebelum memanggil model melalui `entry_scan_v3`. Setiap ID bukti wajib dikutip tepat sekali. Harga entry mengikuti ask untuk LONG dan bid untuk SHORT. Lihat juga [kontrol eksekusi, watchdog dan penguncian ledger](pengamanan-demo.md).
+Pada `run-demo --scan`, aplikasi secara default menyiapkan bukti tren, 50 candle
+15m, 20 candle 1h, 20 candle 4h, indikator 15m, maksimal lima keputusan simbol
+sebelumnya, dan konteks harga serta funding sebelum memanggil model melalui
+`entry_scan_v4`. Setiap ID bukti wajib dikutip tepat sekali. Harga entry mengikuti ask untuk LONG dan bid untuk SHORT. Lihat juga [kontrol eksekusi, watchdog dan penguncian ledger](pengamanan-demo.md).
 Validasi bukti dan angka tetap berlaku. Penjelasan tool calling berikut berlaku
 pada jalur analisis manual, atau saat prefetch scan dinonaktifkan.
 Adapter meminta tool use wajib sampai konteks tren, candle 15m dan indikator 15m

@@ -21,8 +21,8 @@ akses data lewat tools read-only yang terikat snapshot.
 | Konstanta | Nilai |
 |---|---|
 | `PROMPT_VERSION` | `entry_v3` |
-| `SCAN_VERSION` | `entry_scan_v3` |
-| `REVIEW_VERSION` | `review_v4` |
+| `SCAN_VERSION` | `entry_scan_v4` |
+| `REVIEW_VERSION` | `review_v5` |
 | `RANKING_VERSION` | `ranking_v1` |
 
 Prompt lama (`entry_v1.md`, `entry_v2.md`, `review_v1.md`) hash-nya sudah diaudit
@@ -51,6 +51,6 @@ ke DB — JANGAN diedit. Prompt baru = file versi baru + bump konstanta.
   Token yang tidak dilaporkan provider tidak bisa dihitung.
 - Tools (`tools.py`): hanya menerima snapshot schema 2/3; batas candle limit 1-100,
   history limit 1-20, `max_calls` dari setting.
-- Review (`review.py`, `review_v4.md`): dipakai monitor execution untuk HOLD/CLOSE
+- Review (`review.py`, `review_v5.md`): dipakai monitor execution untuk HOLD/CLOSE
   per penutupan 15m; hasil review tidak mengeksekusi order sendiri.
 - `quiet_provider_logs()` mematikan logger Agno; jangan hapus.

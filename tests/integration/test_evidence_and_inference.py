@@ -33,7 +33,7 @@ def test_prefetch_checks_every_id_and_exact_entry(tmp_path):
     snap = load_snapshot(path, sid)
     snap.market_context = Quote(bid=100, ask=101, mark=100, observed_at=snap.cutoff)
     sid = save_snapshot(path, snap)
-    tools = SnapshotTools(path, sid, 4)
+    tools = SnapshotTools(path, sid, 7)
     evidence = scan_request(snap, sid, tools)["evidence"]
     ids = [e["evidence_id"] for e in evidence.values()]
     output = SimpleNamespace(content=proposal("LONG", ids[:1]))

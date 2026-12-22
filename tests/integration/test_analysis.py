@@ -141,7 +141,7 @@ def test_review_uses_same_frozen_evidence_for_single_correction(
     }
     result = review.review_position(settings, item)
     assert result["status"] == ("SUCCEEDED" if fixed else "REVIEW_FAILED")
-    assert len(seen) == 2 and seen[0] == seen[1] and len(seen[0]) == 4
+    assert len(seen) == 2 and seen[0] == seen[1] and len(seen[0]) == 7
     if not fixed:
         assert "review" not in result
     with database(settings.storage.database_path) as con:
@@ -305,9 +305,18 @@ def test_scan_prefetch_and_safe_gateway_errors(tmp_path, scenario):
         assert not body.get("tools")
         payload = json.loads(body["messages"][-1]["content"])
         evidence = payload["evidence"]
-        assert set(evidence) == {"get_trend_context", "get_candles", "get_indicators"}
+        assert set(evidence) == {
+            "get_trend_context",
+            "get_candles_15m",
+            "get_candles_1h",
+            "get_candles_4h",
+            "get_indicators",
+            "get_recent_decisions",
+        }
         assert all(value["snapshot_id"] == sid for value in evidence.values())
-        assert evidence["get_candles"]["data"]["timeframe"] == "15m"
+        assert evidence["get_candles_15m"]["data"]["timeframe"] == "15m"
+        assert evidence["get_candles_1h"]["data"]["timeframe"] == "1h"
+        assert evidence["get_candles_4h"]["data"]["timeframe"] == "4h"
         assert evidence["get_indicators"]["data"]["timeframe"] == "15m"
         if scenario == "connection":
             raise httpx.ConnectError("sensitive-network-error", request=request)
@@ -371,7 +380,7 @@ def test_scan_prefetch_and_safe_gateway_errors(tmp_path, scenario):
     if scenario in {"unsupported", "success"}:
         result = asyncio.run(run())
         assert result["decision"]["action"] == "SHORT"
-        assert result["decision"]["prompt_version"] == "entry_scan_v3"
+        assert result["decision"]["prompt_version"] == "entry_scan_v4"
         assert requests[0]["response_format"] == {"type": "json_object"}
         if scenario == "unsupported":
             assert "response_format" not in requests[-1]
@@ -396,10 +405,10 @@ def test_scan_prefetch_and_safe_gateway_errors(tmp_path, scenario):
         raw = con.execute("SELECT payload FROM analysis_runs").fetchone()[0]
         assert "sensitive-" not in raw
         audit = json.loads(raw)
-        assert len(audit["tool_calls"]) == 3
+        assert len(audit["tool_calls"]) == 6
         assert len(audit["provider_requests"]) == len(requests)
         assert audit.get("provider_retries", 0) == int(transient)
-        assert audit["prompt_version"] == "entry_scan_v3"
+        assert audit["prompt_version"] == "entry_scan_v4"
         assert con.execute("SELECT count(*) FROM decisions").fetchone()[0] == int(
             scenario in {"success", "unsupported"}
         )

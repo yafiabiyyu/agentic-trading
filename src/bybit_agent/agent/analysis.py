@@ -31,6 +31,8 @@ from bybit_agent.storage.database import (
     start_analysis_run,
 )
 
+PREFETCH_CALLS = 6  # trend, 15m/1h/4h candles, 15m indicators, recent decisions
+
 
 class AnalysisError(ValueError):
     """Contains only a safe status code and run ID, never provider response text."""
@@ -161,8 +163,11 @@ def scan_request(snapshot, snapshot_id, tools):
     """Use identical snapshot evidence for a primary and a comparison model."""
     evidence = {
         "get_trend_context": tools.get_trend_context(),
-        "get_candles": tools.get_candles("15m", 20),
+        "get_candles_15m": tools.get_candles("15m", 50),
+        "get_candles_1h": tools.get_candles("1h", 20),
+        "get_candles_4h": tools.get_candles("4h", 20),
         "get_indicators": tools.get_indicators("15m"),
+        "get_recent_decisions": tools.get_recent_decisions(5),
     }
     if snapshot.market_context:
         evidence["get_market_context"] = tools.get_market_context()
@@ -248,7 +253,7 @@ async def analyze_snapshot(
                 "cutoff": snapshot.cutoff.isoformat(),
             }
             if prefetch:
-                if settings.analysis.max_tool_calls < 3 + int(
+                if settings.analysis.max_tool_calls < PREFETCH_CALLS + int(
                     snapshot.market_context is not None
                 ):
                     raise AnalysisError("INSUFFICIENT_TOOL_BUDGET")

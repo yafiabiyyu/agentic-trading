@@ -8,6 +8,7 @@ import pytest
 from pydantic import ValidationError
 
 from bybit_agent import cli, scheduler
+from bybit_agent.agent.factory import SCAN_VERSION
 from bybit_agent.config import Settings
 from bybit_agent.domain.models import Candle, Frame, Snapshot, TrendContext
 from bybit_agent.domain.trading import Decision, Instrument, Quote
@@ -205,7 +206,7 @@ def save_signal(settings, close_ms, ident, *, winner=True, tag="test"):
         invalidation_description="Batal",
         evidence_ids=["e"],
         model_id="current",
-        prompt_version="entry_scan_v3",
+        prompt_version=SCAN_VERSION,
         analysis_only=True,
         schema_version=1,
     )
@@ -365,10 +366,10 @@ def test_frozen_market_tool_and_cutoff(settings):
         bid=99, ask=100, mark=100, observed_at=snap.cutoff, funding_rate="0.0004"
     )
     sid = save_snapshot(path, snap)
-    tools = SnapshotTools(path, sid, 4)
+    tools = SnapshotTools(path, sid, 7)
     message = scan_request(snap, sid, tools)
     assert message["evidence"]["get_market_context"]["data"]["funding_rate"] == "0.0004"
-    assert len(tools.calls) == 4
+    assert len(tools.calls) == 7
     assert "account" not in str(message)
     snap.market_context.observed_at += timedelta(seconds=1)
     with pytest.raises(ValidationError):

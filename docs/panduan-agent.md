@@ -88,9 +88,11 @@ dan 4h. Data ini memberi konteks EMA200 lintas hari. pandas-ta menghitung EMA20,
 EMA200, RSI14, dan ATR14. Snapshot dibekukan di SQLite bersama hash identitasnya.
 
 Pada `run-demo --scan`, `schedule.prefetch_evidence=true` secara default.
-Aplikasi memanggil `get_trend_context`, `get_candles` untuk 20 candle 15m,
-`get_indicators` untuk 15m dan `get_market_context` untuk bid, ask, mark serta
-funding. Agent menerima keempat bukti dan ID melalui prompt `entry_scan_v3.md`.
+Aplikasi memanggil `get_trend_context`, `get_candles` untuk 50 candle 15m,
+20 candle 1h dan 20 candle 4h, `get_indicators` untuk 15m, `get_recent_decisions`
+untuk maksimal lima keputusan simbol sebelumnya, dan `get_market_context` untuk
+bid, ask, mark serta funding. Agent menerima bukti dan ID melalui prompt
+`entry_scan_v4.md`.
 Jalur ini mengurangi pertukaran tool calling lewat provider.
 
 `analyze-once` memakai prompt `entry_v3.md` dan agent memanggil tools baca snapshot.
@@ -195,7 +197,7 @@ Hasil simulasi bergantung pada asumsi fill, biaya dan urutan sentuhan SL/TP.
 | Pengambilan data dan analisis shortlist | `scheduler.analyze_shortlist`, `candle_snapshot`, `analyze_candle` |
 | Penyaringan dan pemilihan proposal | `opportunities.screen`, `opportunities.choose` |
 | Request model, audit dan validasi | `agent/analysis.py`, `agent/factory.py`, `agent/schemas.py` |
-| Prompt scan dan ranking | `agent/prompts/entry_scan_v3.md`, `ranking_v1.md` |
+| Prompt scan dan ranking | `agent/prompts/entry_scan_v4.md`, `ranking_v1.md` |
 | Ukuran posisi dan leverage | `risk/engine.py`, `risk/calculator.py` |
 | Submit dan monitoring | `execution/engine.py`, `execution/monitor.py` |
 | Diagnostik rute model | `agent/probe.py` |

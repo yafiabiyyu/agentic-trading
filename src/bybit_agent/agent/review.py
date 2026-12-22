@@ -5,6 +5,7 @@ import hashlib
 import json
 import time
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from uuid import uuid4
 
 from pydantic import ValidationError
@@ -25,6 +26,42 @@ from bybit_agent.exchange.demo import DemoReader
 from bybit_agent.market.snapshots import collect_snapshot
 from bybit_agent.storage.database import database, save_snapshot
 from bybit_agent.storage.operations import encode
+
+
+def position_context(item, snap):
+    """Pre-compute holding time and unrealized percent for the reviewer."""
+    side = item.get("side")
+    if side not in ("Buy", "Sell"):
+        action = item.get("original", {}).get("action")
+        side = {"LONG": "Buy", "SHORT": "Sell"}.get(action)
+    raw_vwap = (item.get("actual") or {}).get("vwap")
+    vwap = Decimal(raw_vwap) if raw_vwap else None
+    context = {
+        "side": side,
+        "entry_vwap": str(vwap) if vwap is not None else None,
+        "elapsed_minutes": None,
+        "remaining_minutes": None,
+        "exit_price": None,
+        "unrealized_pnl_pct": None,
+    }
+    created = item.get("created")
+    if created:
+        context["elapsed_minutes"] = round(
+            (snap.cutoff - datetime.fromisoformat(created)).total_seconds() / 60, 2
+        )
+    holding = item.get("holding")
+    if holding:
+        context["remaining_minutes"] = round(
+            (datetime.fromisoformat(holding) - snap.cutoff).total_seconds() / 60, 2
+        )
+    quote = snap.market_context
+    if quote and vwap and vwap > 0 and side:
+        price = quote.bid if side == "Buy" else quote.ask
+        direction = 1 if side == "Buy" else -1
+        change = direction * (price - vwap) / vwap * 100
+        context["exit_price"] = str(price)
+        context["unrealized_pnl_pct"] = str(round(change, 4))
+    return context
 
 
 def review_position(settings, item):
@@ -60,19 +97,21 @@ def review_position(settings, item):
         sid = save_snapshot(path, snap)
         expiry = snap.cutoff + timedelta(seconds=settings.analysis.plan_ttl_seconds)
         with database(path) as con:
-            history = [
-                {
-                    key: json.loads(row[0])["review"][key]
-                    for key in ("action", "thesis_status")
-                }
-                for row in con.execute(
-                    """SELECT payload FROM position_reviews WHERE intent_id=?
-                        AND json_extract(payload,'$.status')='SUCCEEDED'
-                        AND json_extract(payload,'$.created_at')<=?
-                        ORDER BY json_extract(payload,'$.created_at') DESC LIMIT 3""",
-                    (item["id"], snap.cutoff.astimezone(UTC).isoformat()),
+            history = []
+            for (row,) in con.execute(
+                """SELECT payload FROM position_reviews WHERE intent_id=?
+                    AND json_extract(payload,'$.status')='SUCCEEDED'
+                    AND json_extract(payload,'$.created_at')<=?
+                    ORDER BY json_extract(payload,'$.created_at') DESC LIMIT 3""",
+                (item["id"], snap.cutoff.astimezone(UTC).isoformat()),
+            ):
+                review = json.loads(row)["review"]
+                history.append(
+                    {
+                        key: review.get(key)
+                        for key in ("action", "thesis_status", "reason_summary")
+                    }
                 )
-            ]
         tools = SnapshotTools(path, sid, settings.analysis.max_tool_calls)
         with quiet_provider_logs():
             agent = build_agent(settings, tools, review=True, prefetched=True)
@@ -89,6 +128,7 @@ def review_position(settings, item):
                 },
                 "actual_entry_vwap": item.get("actual", {}).get("vwap"),
                 "protection": {k: item["risk"][k] for k in ("stop", "target")},
+                "position_context": position_context(item, snap),
                 "recent_reviews": history,
                 "snapshot_id": sid,
                 "cutoff": snap.cutoff.isoformat(),

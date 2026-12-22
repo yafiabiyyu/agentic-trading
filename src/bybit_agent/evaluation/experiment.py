@@ -9,6 +9,7 @@ from typing import Literal
 
 from pydantic import Field
 
+from bybit_agent.agent.analysis import PREFETCH_CALLS
 from bybit_agent.agent.factory import (
     RANKING_VERSION,
     REVIEW_VERSION,
@@ -72,8 +73,8 @@ def register(settings, plan: Plan, now_ms=None):
     validate_llm_settings(settings)
     if not settings.schedule.prefetch_evidence:
         raise ValueError("Experiments require frozen scan evidence")
-    if settings.analysis.max_tool_calls < 4:
-        raise ValueError("Experiments require four snapshot tools")
+    if settings.analysis.max_tool_calls < PREFETCH_CALLS + 1:
+        raise ValueError(f"Experiments require {PREFETCH_CALLS + 1} snapshot tools")
     if plan.previous_model and (
         not plan.previous_model.strip()
         or plan.previous_model.strip() == settings.llm_model_id

@@ -52,6 +52,11 @@ uv run bybit-agent diagnose --config configs/demo.example.toml  # smoke manual, 
   jangan aktifkan sandbox.
 - Snapshot hanya candle closed; 500 candle untuk warm-up EMA200; jangan mengubah
   `CLOSED_CANDLES`/`INTERVALS` tanpa ikut memperbarui literal di config/tools/runner.
+- Prefetch scan memakai enam tool wajib (`PREFETCH_CALLS` di `agent/analysis.py`):
+  trend, candle 15m/50, 1h/20, 4h/20, indikator 15m, lima keputusan terakhir;
+  ditambah `get_market_context` bila quote ada. Mengubah komposisi ini berarti
+  mengubah prompt (`SCAN_VERSION`/`REVIEW_VERSION`), `PREFETCH_CALLS`, batas
+  `max_tool_calls`/`register`, dan tes secara bersamaan.
 - `Snapshot.schema_version=3`, DB `user_version=5`. Snapshot schema 1 ditolak tools.
   Migrasi bertahap 0→2→3→4→5 menjaga payload historis.
 - `finish_analysis_run` hanya valid untuk run berstatus RUNNING; keputusan hanya
