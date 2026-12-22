@@ -4,6 +4,8 @@ MVP agent pengambil keputusan trading untuk Bybit Demo USDT perpetual.
 Agno menjalankan analisis dan keputusan. CCXT mengakses exchange dan pandas-ta
 menghitung indikator. Risk engine dan execution engine menjalankan aturan tetap.
 
+**[Pengamanan, backup, kill switch, health check dan watchdog Demo](docs/pengamanan-demo.md)**
+
 [Panduan lengkap penggunaan, flow agent, ranking, dan penanganan error](docs/panduan-agent.md)
 
 [Eksperimen holdout, forward, pembanding EMA200 dan refleksi transaksi](docs/eksperimen-forward.md)
@@ -53,7 +55,7 @@ uv run pytest
 
 `diagnose` memeriksa market USDT perpetual melalui public mainnet tanpa key.
 `snapshot` mengambil candle closed 15m/1h/4h, menghitung EMA20/200, RSI14,
-ATR14, dan menyimpan JSON bertipe serta hash ke SQLite `data/demo.sqlite3`.
+ATR14, dan menyimpan JSON bertipe serta hash ke SQLite. Proyek lama tetap menggunakan `data/demo.sqlite3` bila tersedia. Instalasi baru memakai `~/.bybit-demo-agent/demo.sqlite3`.
 Setiap timeframe mengambil 500 candle closed untuk warm-up EMA200. Output `trend`
 memuat posisi harga terhadap EMA200, jarak dalam persen, perubahan EMA200 selama
 10 candle, dan jumlah persilangan harga pada 20 transisi terakhir. Ini konteks
@@ -174,7 +176,7 @@ src/bybit_agent/
 ├── exchange/         # reader CCXT dan broker khusus Demo
 ├── market/           # koleksi candle closed, indikator, trend
 ├── storage/          # SQLite: migrasi, upsert candle, snapshot immutable, audit
-├── agent/            # Agno, tools baca, validasi angka, entry_v3, entry_scan_v2, review_v3, ranking_v1
+├── agent/            # Agno, tools baca, validasi angka, entry_v3, entry_scan_v3, review_v4, ranking_v1
 ├── risk/             # kalkulator dan sizing kontrak linear
 ├── execution/        # intent, proteksi, close dan rekonsiliasi
 └── evaluation/       # replay, simulasi dan laporan

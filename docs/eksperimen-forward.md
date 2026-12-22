@@ -24,12 +24,12 @@ berakhir dengan WAIT atau penolakan risiko. Ketika semua kandidat gagal, baca
 
 ## Mendaftarkan eksperimen
 
-Contoh berikut memakai 7 hari holdout dan 14 hari forward, dengan target minimal
-30 trade tertutup **per periode**. Pilih angka sebelum mendaftarkan eksperimen.
+Contoh berikut memakai 60 hari holdout dan 60 hari forward, dengan target minimal
+100 trade tertutup **per periode**. Pilih angka sebelum mendaftarkan eksperimen.
 Parameter durasi dan sampel wajib diberikan. Nilai di contoh hanya ilustrasi.
 
 ```powershell
-uv run --locked bybit-agent experiment-init --name preview-01 --mode preview --holdout-days 7 --forward-days 14 --min-trades 30
+uv run --locked bybit-agent experiment-init --name preview-01 --mode preview --holdout-days 60 --forward-days 60 --min-trades 100 --horizon-minutes 60 --trials 1 --min-effect-bps 0
 uv run --locked bybit-agent run-demo --scan --dry-run --experiment preview-01 --continuous
 ```
 
@@ -61,7 +61,7 @@ membuka posisi di akun Bybit Demo** jika `TRADING_EXECUTION__DEMO_ENABLED=true`.
 Menambahkan `--continuous` menjalankan siklus berulang sampai periode selesai.
 
 ```powershell
-uv run --locked bybit-agent experiment-init --name demo-01 --mode demo --holdout-days 7 --forward-days 14 --min-trades 30
+uv run --locked bybit-agent experiment-init --name demo-01 --mode demo --holdout-days 60 --forward-days 60 --min-trades 100 --horizon-minutes 60 --trials 1 --min-effect-bps 0
 uv run --locked bybit-agent run-demo --scan --confirm-demo --experiment demo-01 --continuous
 ```
 
@@ -103,6 +103,17 @@ dikeluarkan dari simulasi periode tersebut. Perbandingan arah memerlukan horizon
 yang sepenuhnya berada dalam jendela. Jangan menjumlahkan return arah yang
 overlap menjadi hasil portofolio.
 
+## Kriteria sampel dan ketidakpastian
+
+Manifest baru membekukan horizon, jumlah percobaan, ambang efek, seed, ukuran blok, replikasi dan kriteria penilaian. Parameter `--trials` menyatakan jumlah variasi strategi yang diuji dalam satu keluarga. Tetapkan sebelum melihat hasil. Parameter `--min-effect-bps` adalah selisih minimal dalam basis poin. Angka contoh hanya titik awal.
+
+- Snapshot scan dan review selalu memerlukan empat bukti, termasuk quote. Kontrak tiga bukti tetap didukung pada snapshot tanpa konteks pasar di luar eksperimen. Metadata instrumen yang dipakai saat keputusan dibekukan ikut digunakan saat replay eksperimen. Metadata yang hilang membatalkan penilaian atas sampel terkait. Replay manual lama dapat memakai metadata saat refresh dengan label `refresh_time`.
+- Event menentukan keanggotaan periode. Harga awal berasal dari menit penuh pertama setelah publikasi keputusan atau setelah `selected_at` untuk pemenang. Seleksi wajib sesudah publikasi, sebelum expiry dan masih dalam candle yang sama. `paper_selected` adalah simulasi hipotetis pemenang termasuk bila eksekusi kemudian gagal. `failed_after_selection` memisahkan kegagalan tersebut. Hasil aktual memakai ledger. Ledger yang melintasi batas periode dikeluarkan dan dilaporkan.
+- Tiap periode memiliki ekuitas simulasi awal sendiri. Jangan menafsirkan dua hasil sebagai kurva modal berkelanjutan. `paired_signals` memuat semua proposal valid termasuk WAIT dan sinyal yang diblokir risk engine. `selected_signals` dan `regimes_exploratory` adalah irisan deskriptif.
+- [Inferensi berpasangan](../src/bybit_agent/evaluation/inference.py) mengelompokkan semua simbol per hari UTC. Sebanyak 10.000 replikasi bootstrap melingkar mengambil blok dua hari berurutan. Statistik utama adalah selisih rata-rata return arah bersih dalam poin persentase terhadap EMA200 dan strategi flat. Pengujian dua sisi memakai distribusi bootstrap yang dipusatkan. Koreksi Bonferroni membagi alfa 5% dengan empat pengujian dikalikan jumlah variasi terdaftar. Interval persentil yang disesuaikan harus seluruhnya di atas ambang dan p yang disesuaikan di bawah 5%. Variasi nol tidak lolos.
+- Per periode diperlukan minimal 30 hari berisi observasi, setidaknya `max(100, min_trades)` transaksi tertutup, cakupan siklus dan keputusan valid masing-masing minimal 90%, serta net portofolio positif. `raw_slot_coverage` mencakup semua slot. `slot_coverage` mengecualikan slot tanpa scan yang terbukti ditempati posisi Demo tertutup. Kegagalan, integritas versi, ledger, proteksi dan cakupan model pembanding juga diperiksa.
+- Ambang ini merupakan filter awal. Ukuran blok dua hari bisa terlalu pendek pada pasar dengan dependensi yang lebih lama. Jumlah trade tidak mewakili jumlah observasi independen. Tentukan kebutuhan sampel berdasarkan efek yang layak, variansi dan korelasi sebelum eksperimen. Hindari memilih hasil terbaik dari banyak horizon. Pengujian arah tidak membuktikan bahwa ranking, sizing, eksekusi dan review memberikan keuntungan. Jangan mengaktifkan trading live berdasarkan status laporan.
+
 ## Versi pembanding dan biaya LLM
 
 Untuk membandingkan model sebelumnya, tambahkan `--previous-model "ID_MODEL_LAMA"`
@@ -116,7 +127,7 @@ uv run --locked bybit-agent experiment-report --name preview-01 --refresh --comp
 Opsi ini meminta maksimal tiga analisis baru dari model lama, menggunakan prompt
 scan dan bukti awal yang sama. Data hasil trade tidak dikirim. Hasil pertama,
 termasuk kegagalan, disimpan terpisah dari jurnal keputusan dan tidak dapat
-memicu entry. Model pembanding menerima satu permintaan analisis tanpa koreksi.
+memicu entry. Model pembanding mendapat maksimal satu koreksi dengan bukti yang sama. Kuota berlaku total per perintah dan diarahkan ke periode yang memiliki lebih sedikit hasil perbandingan.
 Bandingkan `matched_agent_mean_pct` dan `previous_mean_pct` hanya pada pasangan
 yang valid. Ini pengujian retrospektif model lama dan tidak merekonstruksi
 pengetahuan historis atau gateway masa lalu. Tanpa ID model lama, hanya EMA200

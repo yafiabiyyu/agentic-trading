@@ -6,7 +6,7 @@ pengamatan yang selesai.
 
 ## Verifikasi 22 Desember 2026
 
-- 121 tes lokal lulus. Cakupannya meliputi recovery setelah timeout submit, cancel bersamaan dengan
+- Verifikasi terakhir meluluskan 157 tes lokal. Gunakan CI dan `uv run --locked pytest -q` untuk jumlah terkini. Cakupannya meliputi recovery setelah timeout submit, cancel bersamaan dengan
   fill, proteksi hilang, partial fill, biaya, funding, jurnal, review dan
   pemisahan periode eksperimen. Lihat [tes eksperimen](tests/integration/test_forward.py)
   serta [tes eksekusi](tests/integration/test_trading.py).
@@ -46,14 +46,18 @@ pengamatan yang selesai.
 - [Eksperimen holdout dan forward](docs/eksperimen-forward.md) membekukan
   parameter sebelum observasi. Gunakan `experiment-report` untuk menilai
   cakupan data dan kualitas keputusan per periode.
-- Git sudah aktif. `.env`, folder `.claude/` dan database SQLite baru di
-  `data/` diabaikan. File `data/demo.sqlite3` sudah dilacak dari commit awal.
-  Hindari menyertakan perubahannya saat commit. Menambahkan pola ignore tidak
-  menghapus riwayat file tersebut.
+- File database operasional dikeluarkan dari indeks Git tanpa menghapus salinan kerja. Riwayat commit lama masih memuat versi sebelumnya.
+- [Panduan pengamanan Demo](docs/pengamanan-demo.md) mencakup migrasi, kontrol, watchdog dan audit ledger.
+
+## Bukti verifikasi pengamanan
+
+- Pemeriksaan GET pada posisi Demo yang sudah ada menemukan ukuran yang cocok, order entry serta dua trigger reduce-only Full dengan parent yang benar. Rekonsiliasi pada backup sementara menghasilkan PROTECTED. WebSocket privat berhasil terhubung.
+- Analisis publik SUI melalui OmniRoute dengan `entry_scan_v3` menghasilkan empat ID bukti, nol koreksi dan nol intent. Review `review_v4` pada posisi SUI simulasi juga sukses dengan empat ID, nol koreksi dan nol intent. Kedua pemeriksaan memakai database sementara.
+- Uji gangguan meliputi order ambigu, fill asing, close parsial, sisa rugi harian, keterlambatan wallet, proteksi hilang, penguncian ledger, watchdog dan bootstrap. Pengujian ini tidak mengirim order baru.
 
 ## Verifikasi operasional yang masih terbuka
 
-1. Uji satu siklus tulis terkontrol di akun Demo saat diizinkan. Periksa
+1. Setelah migrasi dari proses lama, verifikasi siklus tulis terkontrol dengan versi baru saat diizinkan. Periksa
    pengaturan leverage Cross, fill, proteksi, review, close dan ledger sesuai
    [panduan Demo](docs/entry-demo.md). Keputusan WAIT atau penolakan risiko
    tidak membuktikan alur eksekusi berhasil.

@@ -91,10 +91,10 @@ pengumpulan berhenti dan aplikasi meminta pemeriksaan sinkronisasi jam.
 Dengan `schedule.prefetch_evidence = true` (default), Python menjalankan empat tool
 wajib pada snapshot yang sama sebelum menghubungi model. Hasilnya mencakup
 konteks tren 15m/1h/4h, 20 candle tertutup terakhir pada 15m dan indikator 15m
-dari 500 candle. Tool keempat membawa bid, ask, mark, funding dan waktu observasi yang dibekukan saat preflight. [Prompt scan](../src/bybit_agent/agent/prompts/entry_scan_v2.md)
+dari 500 candle. Tool keempat membawa bid, ask, mark, funding dan waktu observasi yang dibekukan saat preflight. [Prompt scan](../src/bybit_agent/agent/prompts/entry_scan_v3.md)
 meminta keputusan dalam satu respons. Tidak ada tool tambahan, riwayat atau
 data akun dalam permintaan tersebut. Agent tetap memutuskan LONG, SHORT atau WAIT
-dan harus mengutip ID bukti tren serta menyalin enam perbandingan EMA yang tepat.
+dan harus mengutip setiap ID tepat sekali, menyalin enam perbandingan EMA dan memakai ask untuk LONG atau bid untuk SHORT bila quote tersedia.
 Koreksi dan batas waktu sama dengan analisis manual. Untuk memakai alur tool
 calling manual pada kandidat, atur `TRADING_SCHEDULE__PREFETCH_EVIDENCE=false`.
 
@@ -137,14 +137,14 @@ adalah usulan analisis, belum lolos sizing/risk engine atau kelayakan eksekusi.
 ## Validasi angka
 
 Review posisi memakai empat bukti snapshot yang disiapkan aplikasi, tesis awal,
-kuantitas, SL/TP dan maksimal tiga review terakhir. Batas respons per request
+VWAP aktual bila tersedia, SL/TP dan tindakan serta status tesis dari maksimal tiga review sukses sebelum cutoff. Batas respons per request
 review adalah `analysis.max_review_output_tokens` dengan default 4096.
 Satu koreksi berbagi timeout dan expiry awal. Penolakan review tidak menghentikan
 polling proteksi. Setelah posisi ditutup, [refleksi](eksperimen-forward.md)
 dapat dijalankan terpisah.
 
 [entry_v3](../src/bybit_agent/agent/prompts/entry_v3.md) dan
-[review_v3](../src/bybit_agent/agent/prompts/review_v3.md) meminta objek
+[review_v4](../src/bybit_agent/agent/prompts/review_v4.md) meminta objek
 `ema_checks` dan ID bukti dari `get_trend_context()`. [facts.py](../src/bybit_agent/agent/facts.py)
 membandingkan close terakhir setiap timeframe dengan EMA20 dan EMA200 pada
 timeframe tersebut sebelum pembulatan. Setiap nilai wajib cocok persis dengan

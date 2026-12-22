@@ -8,6 +8,8 @@ bila ingin menggunakan file contoh. Tanpa flag itu, Settings memakai default, en
 dan `.env`. Pair default di kode adalah BTC, sedangkan contoh TOML memilih ZEC.
 Semua harga contoh bersifat ilustratif.
 
+Sebelum menjalankan versi baru, baca [prosedur migrasi, operasi dan pengamanan Demo](pengamanan-demo.md). Proses lama harus berhenti sebelum watchdog atau writer baru diberi izin.
+
 ## Ukuran posisi dan leverage
 
 ```powershell

@@ -14,16 +14,16 @@ trading-agent/
 │   ├── scheduler.py, watch.py, opportunities.py
 │   ├── domain/        models.py, trading.py
 │   ├── market/        snapshots.py, universe.py
-│   ├── exchange/      bybit_ccxt.py, demo.py, port.py, public_stream.py
+│   ├── exchange/      bybit_ccxt.py, demo.py, port.py, public_stream.py, private_stream.py
 │   ├── agent/
 │   │   ├── factory.py, tools.py, facts.py, schemas.py
 │   │   ├── analysis.py, ranking.py, review.py, probe.py
 │   │   ├── comparison.py, reflection.py
-│   │   └── prompts/   entry_v3, entry_scan_v2, ranking_v1, review_v3, reflection_v1
-│   ├── risk/          calculator.py, engine.py
-│   ├── execution/     engine.py, monitor.py
-│   ├── storage/       database.py, operations.py, intents.py
-│   └── evaluation/    simulator.py, replay.py, quality.py, experiment.py, forward.py
+│   │   └── prompts/   entry_v3, entry_scan_v3, ranking_v1, review_v4, reflection_v1
+│   ├── risk/          calculator.py, engine.py, postfill.py
+│   ├── execution/     engine.py, monitor.py, fills.py, audit.py, watchdog.py
+│   ├── storage/       database.py, operations.py, intents.py, control.py, backup.py
+│   └── evaluation/    simulator.py, replay.py, quality.py, experiment.py, forward.py, inference.py
 ├── tests/             unit dan integration
 ├── data/              jurnal SQLite lokal
 └── docs/              dokumentasi dan prosedur operasi

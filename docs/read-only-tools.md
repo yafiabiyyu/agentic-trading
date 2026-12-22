@@ -57,7 +57,9 @@ Tools tidak memberikan sinyal deterministik atau mengeksekusi order.
 from pathlib import Path
 from bybit_agent.agent.tools import SnapshotTools, tool_output_schemas
 
-tools = SnapshotTools(Path("data/demo.sqlite3"), "<snapshot_id dari CLI>")
+from bybit_agent.config import load_settings
+
+tools = SnapshotTools(load_settings().storage.database_path, "<snapshot_id dari CLI>")
 print(tools.get_trend_context())
 print(tools.get_candles(timeframe="15m", limit=5))
 print(tools.get_account_state())
