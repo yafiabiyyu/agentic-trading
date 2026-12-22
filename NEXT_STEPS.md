@@ -1,4 +1,38 @@
-# Langkah selanjutnya
+# Status verifikasi MVP
+
+Kode untuk [lima tahap implementasi](docs/implementation-plan.md) tersedia.
+Status operasional masih memerlukan bukti dari transaksi Demo dan periode
+pengamatan yang selesai.
+
+## Verifikasi 22 Desember 2026
+
+- 121 tes lokal lulus. Cakupannya meliputi recovery setelah timeout submit, cancel bersamaan dengan
+  fill, proteksi hilang, partial fill, biaya, funding, jurnal, review dan
+  pemisahan periode eksperimen. Lihat [tes eksperimen](tests/integration/test_forward.py)
+  serta [tes eksekusi](tests/integration/test_trading.py).
+- GET akun Demo berhasil memeriksa mode Cross, One-Way, order, posisi, fill
+  dan ekuitas. Saat pemeriksaan, tidak ada posisi atau order aktif.
+- Dry-run menerima tiga keputusan dari OmniRoute. Pada satu siklus ZEC SHORT
+  ditolak karena deviasi entry. Pada siklus lain ZEC SHORT terpilih, sementara
+  dua kandidat lain menghasilkan WAIT. Keduanya menggunakan database sementara.
+- Pemeringkatan melalui OmniRoute berhasil pada dua proposal buatan. Review
+  HOLD dan CLOSE serta refleksi berhasil pada data posisi simulasi. Ini belum
+  menguji pengiriman order.
+- Replay 35 keputusan sumber dari salinan jurnal memberikan hasil identik
+  secara online dan offline dengan input yang sama. Sampel ini berisi eksperimen
+  campuran dan tidak dihitung sebagai pengamatan forward terdaftar.
+- `watch --analyze` dengan database sementara menghasilkan enam keputusan valid
+  melalui OmniRoute dari dua penutupan berturut-turut. Pada 08.15 WIB, BTW
+  dan ZEC menghasilkan SHORT, ANT menghasilkan WAIT. Pada 08.30 WIB, HYPE
+  dan ZEC menghasilkan SHORT, HOME menghasilkan WAIT.
+- Pada jalur preview eksperimen 08.30 WIB, HOME menghasilkan WAIT dan dua
+  respons model terpotong di batas 2500 token. Jurnal mencatat kegagalan
+  serta nol intent. Batas default analisis dinaikkan menjadi 5000 token dan
+  review posisi memakai 4096 token. TTL serta batas risiko tetap sama.
+- Uji ulang dengan konfigurasi akhir pada candle 08.30 WIB menghasilkan tiga
+  respons valid. HOME WAIT, HYPE SHORT ditolak karena `LOW_REWARD_RISK`, dan
+  ZEC SHORT terpilih di preview. Quote yang dipakai pada kedua pengujian
+  berbeda. Satu uji ulang belum membuktikan semua respons akan selalu valid.
 
 ## Tersedia untuk diuji
 
@@ -9,6 +43,9 @@
   kegagalan, tindakan agent dan penolakan risiko melalui `history`.
 - Provider menggunakan OpenAI Like. URL localhost di `.env.example` hanya contoh.
   Atur `LLM_BASE_URL` sesuai gateway OmniRoute yang digunakan.
+- [Eksperimen holdout dan forward](docs/eksperimen-forward.md) membekukan
+  parameter sebelum observasi. Gunakan `experiment-report` untuk menilai
+  cakupan data dan kualitas keputusan per periode.
 - Git sudah aktif. `.env`, folder `.claude/` dan database SQLite baru di
   `data/` diabaikan. File `data/demo.sqlite3` sudah dilacak dari commit awal.
   Hindari menyertakan perubahannya saat commit. Menambahkan pola ignore tidak
@@ -16,12 +53,9 @@
 
 ## Verifikasi operasional yang masih terbuka
 
-1. Periksa hasil `watch --analyze` di gateway terkonfigurasi pada beberapa
-   penutupan berturut-turut. Periksa `error_code` dan `run_id` bila analisis gagal.
-   Uji harga publik dan keputusan simulasi belum membuktikan respons provider.
-2. Uji satu siklus tulis terkontrol di akun Demo saat diizinkan. Periksa
+1. Uji satu siklus tulis terkontrol di akun Demo saat diizinkan. Periksa
    pengaturan leverage Cross, fill, proteksi, review, close dan ledger sesuai
    [panduan Demo](docs/entry-demo.md). Keputusan WAIT atau penolakan risiko
    tidak membuktikan alur eksekusi berhasil.
-3. Sebelum eksperimen forward, tentukan periode, biaya, target jumlah trade
+2. Sebelum eksperimen forward, tentukan periode, biaya, target jumlah trade
    dan kriteria pembanding. Lihat [tahap 5](docs/implementation-plan.md#5-forward-demo-dan-perbandingan).
