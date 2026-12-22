@@ -237,6 +237,7 @@ def test_timeout_restart_protection_close_and_ledger(settings):
             orderLinkId=v.sent[-1][0],
             side="Sell",
             execPrice="104",
+            execTime="102",
             closedSize="1.25",
         )
     )
@@ -267,6 +268,109 @@ def test_partial_cancel_fill_race(settings, monkeypatch):
     v.pos["stopLoss"] = "0"
     assert reconcile(settings, v)["state"] == "CLOSING"
     assert v.sent[-1][2] == D("1.25")
+
+
+def test_short_partial_fills_funding_and_slippage():
+    from bybit_agent.execution.engine import ledger
+
+    item = {
+        "contract_size": "0.5",
+        "side": "Sell",
+        "quote": {"bid": "100"},
+        "risk": {"quantity": "4", "initial_risk": "8", "target": "95", "stop": "104"},
+    }
+
+    def fill(price, qty, time):
+        return {"execQty": qty, "execPrice": price, "execFee": "0.10", "execTime": time}
+
+    entries = [fill("98", "1", 1000), fill("100", "1", 1200)]
+    exits = [{**fill("95", "2", 3000), "stopOrderType": "TakeProfit"}]
+    result = ledger(item, entries, exits, [{"execFee": "-0.3"}])
+    assert D(result["gross"]) == 4 and D(result["net"]) == 4
+    assert D(result["initial_risk"]) == 4 and D(result["net_r"]) == 1
+    assert D(result["entry_vwap"]) == 99 and D(result["entry_slippage_bps"]) == 100
+    assert result["holding_seconds"] == 2 and D(result["turnover"]) == 194
+    with pytest.raises(ValueError, match="Unbalanced"):
+        ledger(item, entries[:1], exits, [])
+    with pytest.raises(ValueError, match="fee currency"):
+        ledger(item, entries, [{**exits[0], "feeCurrency": "EUR"}], [])
+    flat = ledger(item, entries, [fill("99", "2", 5000)], [{"execFee": "-0.30"}])
+    assert D(flat["net"]) == D(flat["net_r"]) == 0
+
+
+def test_report_and_reflection_do_not_reenter_market(settings, monkeypatch):
+    from bybit_agent.evaluation.quality import post_trade
+    from bybit_agent.evaluation.replay import report
+
+    v = Venue()
+    item = submit_entry(settings, v, plan())
+    with pytest.raises(ValueError, match="closed"):
+        post_trade(settings, item["id"], ask_agent=True)
+    v.fill()
+    now = int(datetime.now(UTC).timestamp() * 1000)
+    v.trades[0]["execTime"] = str(now)
+    for mark in ("99", "102"):
+        v.pos["markPrice"] = mark
+        assert reconcile(settings, v)["state"] == "PROTECTED"
+    v.trades.extend(
+        [
+            {
+                "execId": "old",
+                "execTime": str(now - 500),
+                "execType": "Funding",
+                "execFee": "777",
+            },
+            dict(
+                v.trades[0],
+                execId="exit",
+                execTime=str(now + 1000),
+                orderId="tp",
+                orderLinkId="",
+                side="Sell",
+                execPrice="104",
+                closedSize="1.25",
+                stopOrderType="TakeProfit",
+            ),
+        ]
+    )
+    v.pos["size"] = "0"
+    assert reconcile(settings, v)["state"] == "CLOSED"
+    data = report(settings)["demo_performance"]
+    assert (
+        data["closed_trades"] == 1 and data["net"] == D("4.8") and data["funding"] == 0
+    )
+    assert data["closed_equity_curve"][0]["equity"] == D("1004.8")
+    assert (
+        data["trades"][0]["sampled_mae_pct"] == -1
+        and data["trades"][0]["sampled_mfe_pct"] == 2
+    )
+    calls = []
+
+    async def reflect(cfg, evidence):
+        assert "equity" not in str(evidence) and "quantity" not in str(evidence)
+        calls.append(evidence)
+        return {"opinion": {"assessment": "Pengujian selesai."}}
+
+    monkeypatch.setattr("bybit_agent.agent.reflection.reflect", reflect)
+    assert post_trade(settings, item["id"])["opinion"] is None
+    stored = post_trade(settings, item["id"], ask_agent=True)
+    assert stored == post_trade(settings, item["id"], ask_agent=True)
+    assert len(calls) == len(v.sent) == 1
+
+
+def test_frozen_sample_latches_loss_without_stopping_monitor(settings, monkeypatch):
+    from bybit_agent.execution import monitor
+
+    now = datetime.now(UTC)
+    path = settings.storage.database_path
+    assert not daily_limit(path, now, D(1000), 0.01)
+    reader = SimpleNamespace(equity_sample=lambda: (D(980), now))
+    monkeypatch.setattr(monitor, "DemoReader", lambda *a, **k: reader)
+    assert monitor.sample_equity(settings, None, "intent")
+    assert daily_limit(path, now, D(1000), 0.01)
+    reader.equity_sample = lambda: (D(900), now - timedelta(minutes=1))
+    with pytest.raises(ValueError, match="Stale"):
+        monitor.sample_equity(settings, None, "intent")
 
 
 def test_demo_transport_signs_only_expected_demo_writes(settings):
@@ -499,7 +603,8 @@ def shortlist(settings, monkeypatch):
             symbol=symbol, frames={tf: frame for tf in ("15m", "1h", "4h")}
         )
 
-    async def analyze(scoped, sid):
+    async def analyze(scoped, sid, *, prefetch):
+        assert prefetch == scoped.schedule.prefetch_evidence
         symbol = scoped.exchange.symbol
         state.analyzed.append(symbol)
         action = state.actions[symbols.index(symbol)]
@@ -546,7 +651,7 @@ def shortlist(settings, monkeypatch):
         )
 
     def broker(scoped, *, confirmed, markets_from):
-        assert confirmed and markets_from is markets
+        assert confirmed and markets_from is state.venues[scoped.exchange.symbol].client
         assert len(state.analyzed) >= len(state.rows)
         symbol = scoped.exchange.symbol
         state.brokers.append(symbol)
@@ -666,6 +771,27 @@ def test_only_eligible_candidate_has_no_extra_llm_call(shortlist):
     result = shortlist.run()
     assert result[-1]["reason"] == "ONLY_ELIGIBLE_CANDIDATE"
     assert not shortlist.ranked and shortlist.brokers == [shortlist.symbols[1]]
+
+
+def test_exhausted_clock_recovery_visible_even_if_preflight_fails(
+    shortlist, monkeypatch
+):
+    import ccxt
+
+    from bybit_agent import scheduler
+
+    def failed_preflight(settings, reader, *, record):
+        reader.client.read_retries = reader.client.clock_resyncs = 1
+        raise ccxt.InvalidNonce("private-response")
+
+    monkeypatch.setattr(scheduler, "preflight", failed_preflight)
+    events = shortlist.run(preview=True)
+    for event in events[:-1]:
+        assert event["stage"] == "preflight"
+        assert event["error_type"] == "InvalidNonce"
+        assert event["clock_resyncs"] == event["read_retries"] == 1
+    assert "private-response" not in str(events)
+    assert not shortlist.analyzed and not shortlist.brokers
 
 
 def test_new_bar_invalidates_entire_selection(shortlist):
@@ -800,7 +926,8 @@ def test_demo_schedule_verifies_before_trade_and_skips_duplicates(
 
     monkeypatch.setattr(scheduler, "DemoBroker", broker)
 
-    async def analyze(s, sid):
+    async def analyze(s, sid, *, prefetch):
+        assert not prefetch
         return {"decision": plan().model_dump(mode="json")}
 
     monkeypatch.setattr(scheduler, "analyze_snapshot", analyze)

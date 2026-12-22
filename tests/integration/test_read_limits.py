@@ -84,3 +84,40 @@ def test_no_retry_on_leverage_change_or_active_monitor(monkeypatch):
     with pytest.raises(BybitReadLimit):
         client.private_get_v5_position_list({"category": "linear", "symbol": "BTCUSDT"})
     assert calls == ["POST", "GET"] and not delays
+
+
+@pytest.mark.parametrize("final_code", [0, 10002])
+def test_private_read_recalibrates_clock_only_once(monkeypatch, final_code):
+    settings = Settings(_env_file=None, api_key="test", api_secret="test")
+    client = BybitReader(settings).client
+    calls, delays = mock_http(
+        monkeypatch, client, [(200, 10002, {}), (200, final_code, {})]
+    )
+    monkeypatch.setattr(
+        client, "fetch_time", lambda params: client.milliseconds() - 2300
+    )
+    if final_code:
+        with pytest.raises(ccxt.InvalidNonce):
+            client.private_get_v5_account_info()
+    else:
+        assert client.private_get_v5_account_info()["retCode"] == 0
+    assert calls == ["GET", "GET"] and not delays
+    assert client.options["timeDifference"] >= 2300
+    assert client.read_retries == client.clock_resyncs == 1
+
+
+def test_nonce_never_replays_a_write(monkeypatch):
+    client = DemoTransport({"apiKey": "test", "secret": "test"})
+    client.urls["api"]["private"] = "https://api-demo.bybit.com"
+    calls, _ = mock_http(monkeypatch, client, [(200, 10002, {})])
+    with pytest.raises(ccxt.InvalidNonce):
+        client.private_post_v5_position_set_leverage(
+            {
+                "category": "linear",
+                "symbol": "ZECUSDT",
+                "buyLeverage": "3",
+                "sellLeverage": "3",
+            }
+        )
+    assert calls == ["POST"]
+    assert client.clock_resyncs == 0

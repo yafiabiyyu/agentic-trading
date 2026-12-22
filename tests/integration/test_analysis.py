@@ -1,5 +1,6 @@
 import asyncio
 import json
+import sys
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
@@ -13,8 +14,9 @@ from bybit_agent.agent.analysis import (
     analyze_snapshot,
     validate_proposal,
 )
-from bybit_agent.agent.factory import EvidenceFirstChat, build_agent
+from bybit_agent.agent.factory import EvidenceFirstChat, build_agent, model_options
 from bybit_agent.agent.facts import Measurements
+from bybit_agent.agent.probe import probe_llm
 from bybit_agent.agent.schemas import EntryDecision, PositionReview
 from bybit_agent.agent.tools import SnapshotTools
 from bybit_agent.config import Settings
@@ -86,6 +88,320 @@ def test_openai_like_uses_configured_gateway_for_entry_and_review(tmp_path):
             assert isinstance(model, EvidenceFirstChat)
             assert model.id == settings.llm_model_id
             assert model.base_url == settings.llm_base_url
+            assert model.max_tokens == (
+                settings.analysis.max_review_output_tokens
+                if review
+                else settings.analysis.max_output_tokens
+            )
+
+
+@pytest.mark.parametrize("fixed", [True, False])
+def test_review_uses_same_frozen_evidence_for_single_correction(
+    tmp_path, monkeypatch, fixed
+):
+    from bybit_agent.agent import review
+    from bybit_agent.domain.trading import Quote
+
+    settings, sid = setup_run(tmp_path)
+    snap = load_snapshot(settings.storage.database_path, sid)
+    snap.market_context = Quote(bid=100, ask=101, mark=100, observed_at=snap.cutoff)
+    reader = SimpleNamespace(market_quote=lambda: snap.market_context)
+    monkeypatch.setattr(review, "DemoReader", lambda s: reader)
+    monkeypatch.setattr(review, "collect_snapshot", lambda r, p: snap)
+    seen = []
+
+    async def generate(message, stream):
+        data = json.loads(message)
+        assert "private-balance" not in message
+        seen.append(data["evidence"])
+        trend = data["evidence"]["get_trend_context"]
+        return SimpleNamespace(
+            status="COMPLETED",
+            content={
+                "action": "CLOSE",
+                "thesis_status": "INVALID",
+                "reason_summary": "Dukungan melemah.",
+                "evidence_ids": [
+                    trend["evidence_id"] if fixed and len(seen) == 2 else "unknown"
+                ],
+                "ema_checks": trend["data"]["ema_checks"],
+            },
+        )
+
+    monkeypatch.setattr(
+        review, "build_agent", lambda *a, **kw: SimpleNamespace(arun=generate)
+    )
+    item = {
+        "id": "intent",
+        "decision_id": "original",
+        "symbol": snap.symbol,
+        "original": {"action": "LONG"},
+        "filled": "1",
+        "risk": {"stop": "98", "target": "104", "equity": "private-balance"},
+    }
+    result = review.review_position(settings, item)
+    assert result["status"] == ("SUCCEEDED" if fixed else "REVIEW_FAILED")
+    assert len(seen) == 2 and seen[0] == seen[1] and len(seen[0]) == 4
+    if not fixed:
+        assert "review" not in result
+    with database(settings.storage.database_path) as con:
+        assert con.execute("SELECT count(*) FROM position_reviews").fetchone()[0] == 1
+        assert con.execute("SELECT count(*) FROM execution_intents").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize(
+    "key,value",
+    [
+        ("LLM_TEMPERATURE", "2.1"),
+        ("LLM_TEMPERATURE", "NaN"),
+        ("LLM_TOP_P", "0"),
+        ("LLM_FREQUENCY_PENALTY", "-2.2"),
+        ("LLM_PRESENCE_PENALTY", "inf"),
+        ("LLM_SEED", "1.5"),
+        ("LLM_REASONING_EFFORT", "invalid"),
+    ],
+)
+def test_generation_options_reject_invalid_values(key, value):
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, **{key: value})
+
+
+@pytest.mark.parametrize("status", [200, 429])
+def test_llm_probe_is_isolated_and_redacted(tmp_path, monkeypatch, capsys, status):
+    from bybit_agent import cli
+    from bybit_agent.agent import probe
+
+    expected = {
+        "temperature": 0,
+        "top_p": 0.9,
+        "seed": 0,
+        "frequency_penalty": -0.3,
+        "presence_penalty": 0,
+        "reasoning_effort": "low",
+    }
+    env_file = tmp_path / ".env"
+    for name in expected:
+        monkeypatch.delenv("LLM_" + name.upper(), raising=False)
+    env_file.write_text(
+        "\n".join(
+            f"LLM_{key.upper()}={value if status == 200 else ''}"
+            for key, value in expected.items()
+        ),
+        encoding="utf-8",
+    )
+    settings = Settings(
+        _env_file=env_file,
+        llm_provider="omniroute",
+        llm_base_url="https://gateway.invalid/v1",
+        llm_model_id="test/model",
+        llm_api_key="test-secret-never-log",
+    )
+    settings.storage.database_path = tmp_path / "never-created.db"
+    monkeypatch.setattr(cli, "load_settings", lambda *a, **k: settings)
+    monkeypatch.setattr(cli, "BybitReader", lambda *a, **k: pytest.fail("Bybit access"))
+    monkeypatch.setattr(sys, "argv", ["bybit-agent", "diagnose", "--llm"])
+    requests = []
+
+    def handler(request):
+        body = json.loads(request.content)
+        requests.append(body)
+        assert not body.get("tools")
+        if status != 200:
+            return httpx.Response(status, json={"error": {"message": "raw-secret"}})
+        return httpx.Response(
+            200,
+            json={
+                "id": "test",
+                "object": "chat.completion",
+                "created": 1700000000,
+                "model": "test/model",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": '{"status":"OK"}'},
+                        "finish_reason": "stop",
+                    }
+                ],
+            },
+        )
+
+    async def run(config):
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            client = AsyncOpenAI(
+                api_key="mock",
+                base_url="https://gateway.invalid/v1",
+                http_client=http,
+                max_retries=0,
+            )
+            model = EvidenceFirstChat(**model_options(config), async_client=client)
+            return await probe_llm(config, model=model)
+
+    monkeypatch.setattr(probe, "probe_llm", run)
+    if status == 200:
+        cli.main()
+    else:
+        with pytest.raises(SystemExit, match="1"):
+            cli.main()
+    output = capsys.readouterr()
+    assert "secret" not in output.out + output.err
+    result = json.loads(output.out)
+    assert len(requests) == result["provider_request_count"] == 1
+    sent = {key: requests[0][key] for key in expected if key in requests[0]}
+    assert sent == result["generation"] == (expected if status == 200 else {})
+    assert result["status"] == ("SUCCEEDED" if status == 200 else "FAILED")
+    if status == 429:
+        assert result["provider_http_codes"] == [429]
+        assert result["provider_failure"] == "RATE_LIMIT"
+    assert not settings.storage.database_path.exists()
+
+
+def test_provider_diagnostics_survive_scheduler_history(tmp_path):
+    from bybit_agent.scheduler import entry_event
+    from bybit_agent.storage.operations import history
+
+    settings, _ = setup_run(tmp_path)
+    details = {
+        "provider_http_codes": [504],
+        "provider_failure": "GATEWAY_TIMEOUT",
+        "analysis_seconds": 62.3,
+        "provider_request_count": 1,
+    }
+    with entry_event(settings, 900000, "demo") as event:
+        event["stage"] = "analysis"
+        raise AnalysisError(
+            "private-message",
+            run_id="run",
+            error_code="PROVIDER_RUN_INCOMPLETE",
+            provider_details=details,
+        )
+    row = history(settings.storage.database_path)["events"][0]
+    assert "private-message" not in str(row)
+    assert row["stage"] == "analysis" and row["run_id"] == "run"
+    for key, value in details.items():
+        assert row[key] == value
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "success",
+        "unsupported",
+        "server",
+        "connection",
+        "timeout",
+        "bad_request",
+        "native",
+    ],
+)
+def test_scan_prefetch_and_safe_gateway_errors(tmp_path, scenario):
+    settings, sid = setup_run(tmp_path)
+    settings.llm_structured_outputs = scenario == "native"
+    requests = []
+
+    def handler(request):
+        body = json.loads(request.content)
+        requests.append(body)
+        assert not body.get("tools")
+        payload = json.loads(body["messages"][-1]["content"])
+        evidence = payload["evidence"]
+        assert set(evidence) == {"get_trend_context", "get_candles", "get_indicators"}
+        assert all(value["snapshot_id"] == sid for value in evidence.values())
+        assert evidence["get_candles"]["data"]["timeframe"] == "15m"
+        assert evidence["get_indicators"]["data"]["timeframe"] == "15m"
+        if scenario == "connection":
+            raise httpx.ConnectError("sensitive-network-error", request=request)
+        if scenario == "timeout":
+            raise httpx.ReadTimeout("sensitive-network-error", request=request)
+        if scenario in {"unsupported", "native"} and len(requests) == 1:
+            return httpx.Response(
+                400,
+                json={
+                    "error": {"message": "response_format not supported sensitive-body"}
+                },
+            )
+        if scenario in {"server", "bad_request"}:
+            return httpx.Response(
+                503 if scenario == "server" else 400,
+                json={"error": {"message": "sensitive-body"}},
+            )
+        proposal_json = proposal(
+            "SHORT", [evidence["get_trend_context"]["evidence_id"]]
+        )
+        return httpx.Response(
+            200,
+            json={
+                "id": "test",
+                "object": "chat.completion",
+                "created": 1700000000,
+                "model": "test/model",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": json.dumps(proposal_json),
+                        },
+                        "finish_reason": "stop",
+                    }
+                ],
+            },
+        )
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            client = AsyncOpenAI(
+                api_key="mock",
+                base_url="https://gateway.invalid/v1",
+                http_client=http,
+                max_retries=0,
+            )
+
+            def factory(config, tools, *, prefetched):
+                model = EvidenceFirstChat(
+                    id="test/model",
+                    async_client=client,
+                    supports_native_structured_outputs=config.llm_structured_outputs,
+                    snapshot_tools=tools,
+                )
+                return build_agent(config, tools, model=model, prefetched=prefetched)
+
+            return await analyze_snapshot(
+                settings, sid, agent_factory=factory, prefetch=True
+            )
+
+    if scenario in {"unsupported", "success"}:
+        result = asyncio.run(run())
+        assert result["decision"]["action"] == "SHORT"
+        assert result["decision"]["prompt_version"] == "entry_scan_v2"
+        assert requests[0]["response_format"] == {"type": "json_object"}
+        if scenario == "unsupported":
+            assert "response_format" not in requests[-1]
+    else:
+        with pytest.raises(AnalysisError) as error:
+            asyncio.run(run())
+        assert error.value.error_code == "PROVIDER_RUN_INCOMPLETE"
+        expected = {
+            "server": ("UNAVAILABLE", [503]),
+            "bad_request": ("HTTP_ERROR", [400]),
+            "native": ("UNSUPPORTED_RESPONSE_FORMAT", [400]),
+            "connection": ("CONNECTION", []),
+            "timeout": ("TIMEOUT", []),
+        }
+        category, codes = expected[scenario]
+        assert error.value.provider_details["provider_failure"] == category
+        assert error.value.provider_details.get("provider_http_codes", []) == codes
+        assert "sensitive-" not in str(error.value)
+    assert len(requests) == (2 if scenario == "unsupported" else 1)
+    with database(settings.storage.database_path) as con:
+        raw = con.execute("SELECT payload FROM analysis_runs").fetchone()[0]
+        assert "sensitive-" not in raw
+        audit = json.loads(raw)
+        assert len(audit["tool_calls"]) == 3
+        assert len(audit["provider_requests"]) == len(requests)
+        assert audit["prompt_version"] == "entry_scan_v2"
+        assert con.execute("SELECT count(*) FROM decisions").fetchone()[0] == int(
+            scenario in {"success", "unsupported"}
+        )
 
 
 @pytest.mark.parametrize("action", ["LONG", "SHORT", "WAIT"])
@@ -254,7 +570,7 @@ def test_watch_entry_rechecks_snapshot_and_never_submits(tmp_path, monkeypatch):
     monkeypatch.setattr(
         scheduler,
         "analyze_snapshot",
-        lambda s, key: analyze_snapshot(s, key, agent_factory=factory),
+        lambda s, key, **kw: analyze_snapshot(s, key, agent_factory=factory, **kw),
     )
     asyncio.run(run())
     event = history(settings.storage.database_path, symbol)["events"][0]
